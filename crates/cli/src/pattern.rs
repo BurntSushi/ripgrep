@@ -75,6 +75,9 @@ pub fn pattern_from_bytes(
 
 /// Read patterns from a file path, one per line.
 ///
+/// As with [`patterns_from_reader`], the pattern at index `i` was read from
+/// line `i + 1`.
+///
 /// If there was a problem reading or if any of the patterns contain invalid
 /// UTF-8, then an error is returned. If there was a problem with a specific
 /// pattern, then the error message will include the line number and the file
@@ -97,6 +100,9 @@ pub fn patterns_from_path<P: AsRef<Path>>(path: P) -> io::Result<Vec<String>> {
 
 /// Read patterns from stdin, one per line.
 ///
+/// As with [`patterns_from_reader`], the pattern at index `i` was read from
+/// line `i + 1`.
+///
 /// If there was a problem reading or if any of the patterns contain invalid
 /// UTF-8, then an error is returned. If there was a problem with a specific
 /// pattern, then the error message will include the line number and the fact
@@ -110,6 +116,11 @@ pub fn patterns_from_stdin() -> io::Result<Vec<String>> {
 }
 
 /// Read patterns from any reader, one per line.
+///
+/// Every line produces exactly one pattern, including empty lines, and the
+/// patterns are returned in the order they were read. That is, the pattern at
+/// index `i` was read from line `i + 1`. Callers can use this to report where
+/// a pattern came from.
 ///
 /// If there was a problem reading or if any of the patterns contain invalid
 /// UTF-8, then an error is returned. If there was a problem with a specific
@@ -177,5 +188,13 @@ mod tests {
         let pat = OsStr::from_bytes(b"abc\xFFxyz");
         let err = pattern_from_os(pat).unwrap_err();
         assert_eq!(3, err.valid_up_to());
+    }
+
+    // Callers derive the line number of a pattern from its index, so empty
+    // lines must not be skipped.
+    #[test]
+    fn reader_one_pattern_per_line() {
+        let pats = patterns_from_reader(&b"foo\n\nbar\r\n\nquux"[..]).unwrap();
+        assert_eq!(pats, vec!["foo", "", "bar", "", "quux"]);
     }
 }
