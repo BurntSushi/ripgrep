@@ -10,6 +10,14 @@ use {
 
 use crate::{MAX_LOOK_AHEAD, hyperlink::HyperlinkPath};
 
+/// The original line delta and line-start byte offset (relative to the matched
+/// slice) corresponding to a line in a replacement buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LineLocation {
+    pub(crate) line_delta: u64,
+    pub(crate) byte_offset: u64,
+}
+
 /// A type for handling replacements while amortizing allocation.
 pub(crate) struct Replacer<M: Matcher> {
     space: Option<Space<M>>,
@@ -22,6 +30,9 @@ struct Space<M: Matcher> {
     dst: Vec<u8>,
     /// The place to store match offsets in terms of `dst`.
     matches: Vec<Match>,
+    /// For multi-line replacements, maps each output line in `dst` to its
+    /// original line delta and byte offset relative to the searched range.
+    line_locations: Vec<LineLocation>,
 }
 
 impl<M: Matcher> fmt::Debug for Replacer<M> {
@@ -61,11 +72,11 @@ impl<M: Matcher> Replacer<M> {
         let is_multi_line = searcher.multi_line_with_matcher(&matcher);
         // Get the line_terminator that was removed (if any) so we can add it
         // back.
-        let line_terminator = if is_multi_line {
+        let (line_terminator, multi_line_term) = if is_multi_line {
             if haystack[range.end..].len() >= MAX_LOOK_AHEAD {
                 haystack = &haystack[..range.end + MAX_LOOK_AHEAD];
             }
-            &[]
+            (&[][..], Some(searcher.line_terminator().as_byte()))
         } else {
             // When searching a single line, we should remove the line
             // terminator. Otherwise, it's possible for the regex (via
@@ -75,21 +86,28 @@ impl<M: Matcher> Replacer<M> {
             let line_terminator =
                 trim_line_terminator(searcher, haystack, &mut m);
             haystack = &haystack[..m.end()];
-            line_terminator
+            (line_terminator, None)
         };
         {
-            let &mut Space { ref mut dst, ref mut caps, ref mut matches } =
-                self.allocate(matcher)?;
+            let &mut Space {
+                ref mut dst,
+                ref mut caps,
+                ref mut matches,
+                ref mut line_locations,
+            } = self.allocate(matcher)?;
             dst.clear();
             matches.clear();
+            line_locations.clear();
 
             replace_with_captures_in_context(
                 matcher,
                 haystack,
                 line_terminator,
+                multi_line_term,
                 range.clone(),
                 caps,
                 dst,
+                line_locations,
                 |caps, dst| {
                     let start = dst.len();
                     caps.interpolate(
@@ -127,6 +145,21 @@ impl<M: Matcher> Replacer<M> {
         }
     }
 
+    /// Return the original line locations corresponding to each line in the
+    /// prior multi-line replacement buffer.
+    pub(crate) fn line_locations(&self) -> &[LineLocation] {
+        match self.space {
+            None => &[],
+            Some(ref space) => {
+                if space.matches.is_empty() {
+                    &[]
+                } else {
+                    &space.line_locations
+                }
+            }
+        }
+    }
+
     /// Clear space used for performing a replacement.
     ///
     /// Subsequent calls to `replacement` after calling `clear` (but before
@@ -135,6 +168,7 @@ impl<M: Matcher> Replacer<M> {
         if let Some(ref mut space) = self.space {
             space.dst.clear();
             space.matches.clear();
+            space.line_locations.clear();
         }
     }
 
@@ -147,7 +181,12 @@ impl<M: Matcher> Replacer<M> {
         if self.space.is_none() {
             let caps =
                 matcher.new_captures().map_err(io::Error::error_message)?;
-            self.space = Some(Space { caps, dst: vec![], matches: vec![] });
+            self.space = Some(Space {
+                caps,
+                dst: vec![],
+                matches: vec![],
+                line_locations: vec![],
+            });
         }
         Ok(self.space.as_mut().unwrap())
     }
@@ -173,6 +212,7 @@ pub(crate) struct Sunk<'a> {
     context_kind: Option<&'a SinkContextKind>,
     matches: &'a [Match],
     original_matches: &'a [Match],
+    line_locations: &'a [LineLocation],
 }
 
 impl<'a> Sunk<'a> {
@@ -185,6 +225,7 @@ impl<'a> Sunk<'a> {
             context_kind: None,
             matches: &[],
             original_matches: &[],
+            line_locations: &[],
         }
     }
 
@@ -193,6 +234,7 @@ impl<'a> Sunk<'a> {
         sunk: &'a SinkMatch<'a>,
         original_matches: &'a [Match],
         replacement: Option<(&'a [u8], &'a [Match])>,
+        line_locations: &'a [LineLocation],
     ) -> Sunk<'a> {
         let (bytes, matches) =
             replacement.unwrap_or_else(|| (sunk.bytes(), original_matches));
@@ -203,6 +245,11 @@ impl<'a> Sunk<'a> {
             context_kind: None,
             matches,
             original_matches,
+            line_locations: if replacement.is_some() {
+                line_locations
+            } else {
+                &[]
+            },
         }
     }
 
@@ -221,6 +268,7 @@ impl<'a> Sunk<'a> {
             context_kind: Some(sunk.kind()),
             matches,
             original_matches,
+            line_locations: &[],
         }
     }
 
@@ -242,6 +290,20 @@ impl<'a> Sunk<'a> {
     #[inline]
     pub(crate) fn original_matches(&self) -> &'a [Match] {
         self.original_matches
+    }
+
+    #[inline]
+    pub(crate) fn line_location(
+        &self,
+        line_index: u64,
+        fallback_byte_offset: usize,
+    ) -> LineLocation {
+        self.line_locations.get(line_index as usize).copied().unwrap_or(
+            LineLocation {
+                line_delta: line_index,
+                byte_offset: fallback_byte_offset as u64,
+            },
+        )
     }
 
     #[inline]
@@ -603,6 +665,111 @@ pub(crate) fn trim_line_terminator<'b>(
     }
 }
 
+/// Maps lines in a multi-line replacement buffer back to the line delta and
+/// line-start byte offset in the original matched slice.
+struct LineMapper<'a> {
+    orig: &'a [u8],
+    range_start: usize,
+    line_term: u8,
+    locations: &'a mut Vec<LineLocation>,
+    cur_line_delta: u64,
+    cur_line_start: usize,
+    orig_cursor: usize,
+    at_line_start: bool,
+}
+
+impl<'a> LineMapper<'a> {
+    fn new(
+        orig: &'a [u8],
+        range_start: usize,
+        line_term: u8,
+        locations: &'a mut Vec<LineLocation>,
+    ) -> LineMapper<'a> {
+        LineMapper {
+            orig,
+            range_start,
+            line_term,
+            locations,
+            cur_line_delta: 0,
+            cur_line_start: 0,
+            orig_cursor: 0,
+            at_line_start: true,
+        }
+    }
+
+    fn record_line_start(&mut self) {
+        self.locations.push(LineLocation {
+            line_delta: self.cur_line_delta,
+            byte_offset: self.cur_line_start as u64,
+        });
+        self.at_line_start = false;
+    }
+
+    fn push_unmatched(&mut self, gap_end_abs: usize) {
+        let gap_end = gap_end_abs.saturating_sub(self.range_start);
+        if gap_end <= self.orig_cursor {
+            return;
+        }
+        let gap = &self.orig[self.orig_cursor..gap_end];
+        let mut pos = 0;
+        while pos < gap.len() {
+            if self.at_line_start {
+                self.record_line_start();
+            }
+            match gap[pos..].find_byte(self.line_term) {
+                Some(rel) => {
+                    let nl = pos + rel;
+                    self.cur_line_delta += 1;
+                    self.cur_line_start = self.orig_cursor + nl + 1;
+                    self.at_line_start = true;
+                    pos = nl + 1;
+                }
+                None => break,
+            }
+        }
+        self.orig_cursor = gap_end;
+    }
+
+    fn advance_one_orig_line_term(&mut self, orig_end: usize) {
+        if self.orig_cursor >= orig_end {
+            return;
+        }
+        if let Some(rel) =
+            self.orig[self.orig_cursor..orig_end].find_byte(self.line_term)
+        {
+            self.cur_line_delta += 1;
+            self.cur_line_start = self.orig_cursor + rel + 1;
+            self.orig_cursor = self.cur_line_start;
+        } else {
+            self.orig_cursor = orig_end;
+        }
+    }
+
+    fn push_replacement(&mut self, match_end_abs: usize, rep: &[u8]) {
+        let orig_end = match_end_abs.saturating_sub(self.range_start);
+        if self.at_line_start && !rep.is_empty() {
+            self.record_line_start();
+        }
+        let mut rep_pos = 0;
+        while rep_pos < rep.len() {
+            match rep[rep_pos..].find_byte(self.line_term) {
+                Some(rel) => {
+                    self.advance_one_orig_line_term(orig_end);
+                    self.at_line_start = true;
+                    rep_pos += rel + 1;
+                    if rep_pos < rep.len() {
+                        self.record_line_start();
+                    }
+                }
+                None => break,
+            }
+        }
+        while self.orig_cursor < orig_end {
+            self.advance_one_orig_line_term(orig_end);
+        }
+    }
+}
+
 /// Like `Matcher::replace_with_captures_at`, but accepts an end bound.
 ///
 /// See also: `find_iter_at_in_context` for why we need this.
@@ -610,30 +777,46 @@ fn replace_with_captures_in_context<M, F>(
     matcher: M,
     bytes: &[u8],
     line_terminator: &[u8],
+    multi_line_term: Option<u8>,
     range: std::ops::Range<usize>,
     caps: &mut M::Captures,
     dst: &mut Vec<u8>,
+    line_locations: &mut Vec<LineLocation>,
     mut append: F,
 ) -> Result<(), M::Error>
 where
     M: Matcher,
     F: FnMut(&M::Captures, &mut Vec<u8>) -> bool,
 {
+    let mut mapper = multi_line_term.map(|lt| {
+        LineMapper::new(&bytes[range.start..], range.start, lt, line_locations)
+    });
     let mut last_match = range.start;
     matcher.captures_iter_at(bytes, range.start, caps, |caps| {
         let m = caps.get(0).unwrap();
         if m.start() >= range.end {
             return false;
         }
+        if let Some(ref mut mapper) = mapper {
+            mapper.push_unmatched(m.start());
+        }
         dst.extend(&bytes[last_match..m.start()]);
         last_match = m.end();
-        append(caps, dst)
+        let rep_start = dst.len();
+        let cont = append(caps, dst);
+        if let Some(ref mut mapper) = mapper {
+            mapper.push_replacement(m.end(), &dst[rep_start..]);
+        }
+        cont
     })?;
     let end = if last_match > range.end {
         bytes.len()
     } else {
         std::cmp::min(bytes.len(), range.end)
     };
+    if let Some(ref mut mapper) = mapper {
+        mapper.push_unmatched(end);
+    }
     dst.extend(&bytes[last_match..end]);
     // Add back any line terminator.
     dst.extend(line_terminator);

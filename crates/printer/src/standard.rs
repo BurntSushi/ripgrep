@@ -915,6 +915,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
             mat,
             &sink.standard.matches,
             sink.replacer.replacement(),
+            sink.replacer.line_locations(),
         );
         StandardImpl { sunk, ..StandardImpl::new(searcher, sink) }
     }
@@ -1048,15 +1049,21 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         let line_term = self.searcher.line_terminator().as_byte();
         let bytes = self.sunk.bytes();
         let matches = self.sunk.matches();
+        let original_matches = self.sunk.original_matches();
+        let column = original_matches
+            .first()
+            .or_else(|| matches.first())
+            .map(|m| m.start() as u64 + 1);
         let mut midx = 0;
         let mut count = 0;
         let mut stepper = LineStep::new(line_term, 0, bytes.len());
         while let Some((start, end)) = stepper.next(bytes) {
             let mut line = Match::new(start, end);
+            let loc = self.sunk.line_location(count, line.start());
             self.write_prelude(
-                self.sunk.absolute_byte_offset() + line.start() as u64,
-                self.sunk.line_number().map(|n| n + count),
-                Some(matches[0].start() as u64 + 1),
+                self.sunk.absolute_byte_offset() + loc.byte_offset,
+                self.sunk.line_number().map(|n| n + loc.line_delta),
+                column,
             )?;
             count += 1;
             self.trim_ascii_prefix(bytes, &mut line);
@@ -1075,11 +1082,13 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         let spec = self.config().colors.matched();
         let bytes = self.sunk.bytes();
         let matches = self.sunk.matches();
+        let original_matches = self.sunk.original_matches();
         let mut midx = 0;
         let mut count = 0;
         let mut stepper = LineStep::new(line_term, 0, bytes.len());
         while let Some((start, end)) = stepper.next(bytes) {
             let mut line = Match::new(start, end);
+            let loc = self.sunk.line_location(count, line.start());
             self.trim_line_terminator(bytes, &mut line);
             self.trim_ascii_prefix(bytes, &mut line);
             while !line.is_empty() {
@@ -1092,6 +1101,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                     }
                 }
                 let m = matches[midx];
+                let orig_m = original_matches.get(midx).copied().unwrap_or(m);
 
                 if line.start() < m.start() {
                     let upto = cmp::min(line.end(), m.start());
@@ -1099,9 +1109,10 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                 } else {
                     let upto = cmp::min(line.end(), m.end());
                     self.write_prelude(
-                        self.sunk.absolute_byte_offset() + m.start() as u64,
-                        self.sunk.line_number().map(|n| n + count),
-                        Some(m.start() as u64 + 1),
+                        self.sunk.absolute_byte_offset()
+                            + orig_m.start() as u64,
+                        self.sunk.line_number().map(|n| n + loc.line_delta),
+                        Some(orig_m.start() as u64 + 1),
                     )?;
 
                     let this_line = line.with_end(upto);
@@ -1125,7 +1136,9 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         let line_term = self.searcher.line_terminator().as_byte();
         let spec = self.config().colors.matched();
         let bytes = self.sunk.bytes();
-        for &m in self.sunk.matches() {
+        let original_matches = self.sunk.original_matches();
+        for (midx, &m) in self.sunk.matches().iter().enumerate() {
+            let orig_m = original_matches.get(midx).copied().unwrap_or(m);
             let mut count = 0;
             let mut stepper = LineStep::new(line_term, 0, bytes.len());
             while let Some((start, end)) = stepper.next(bytes) {
@@ -1136,10 +1149,15 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                     count += 1;
                     continue;
                 }
+                let loc = self.sunk.line_location(count, line.start());
                 self.write_prelude(
-                    self.sunk.absolute_byte_offset() + line.start() as u64,
-                    self.sunk.line_number().map(|n| n + count),
-                    Some(m.start().saturating_sub(line.start()) as u64 + 1),
+                    self.sunk.absolute_byte_offset() + loc.byte_offset,
+                    self.sunk.line_number().map(|n| n + loc.line_delta),
+                    Some(
+                        orig_m.start().saturating_sub(loc.byte_offset as usize)
+                            as u64
+                            + 1,
+                    ),
                 )?;
                 count += 1;
                 self.trim_line_terminator(bytes, &mut line);
@@ -4012,5 +4030,126 @@ e
         let got = printer_contents(&mut printer);
         let expected = "hello\nworld\r\n";
         assert_eq_printed!(expected, got);
+    }
+
+    #[test]
+    fn replacement_multi_line_adjacent_line_numbers() {
+        let haystack = "X\na\nX\nb\nX\nc\n";
+        let matcher = RegexMatcher::new(r"X\n(.)").unwrap();
+        let mut printer = StandardBuilder::new()
+            .byte_offset(true)
+            .replacement(Some(b"$1".to_vec()))
+            .build(NoColor::new(vec![]));
+        SearcherBuilder::new()
+            .line_number(true)
+            .multi_line(true)
+            .build()
+            .search_reader(
+                &matcher,
+                haystack.as_bytes(),
+                printer.sink(&matcher),
+            )
+            .unwrap();
+
+        let got = printer_contents(&mut printer);
+        let expected = "1:0:a\n3:4:b\n5:8:c\n";
+        assert_eq_printed!(expected, got);
+    }
+
+    #[test]
+    fn replacement_multi_line_only_matching_adjacent() {
+        let haystack = "X\na\nX\nb\nX\nc\n";
+        let matcher = RegexMatcher::new(r"X\n(.)").unwrap();
+        let mut printer = StandardBuilder::new()
+            .only_matching(true)
+            .column(true)
+            .byte_offset(true)
+            .replacement(Some(b"$1".to_vec()))
+            .build(NoColor::new(vec![]));
+        SearcherBuilder::new()
+            .line_number(true)
+            .multi_line(true)
+            .build()
+            .search_reader(
+                &matcher,
+                haystack.as_bytes(),
+                printer.sink(&matcher),
+            )
+            .unwrap();
+
+        let got = printer_contents(&mut printer);
+        let expected = "1:1:0:a\n3:5:4:b\n5:9:8:c\n";
+        assert_eq_printed!(expected, got);
+    }
+
+    #[test]
+    fn replacement_multi_line_per_match_adjacent() {
+        let haystack = "foo X\na\nbar X\nb\n";
+        let matcher = RegexMatcher::new(r"X\n(.)").unwrap();
+        let mut printer = StandardBuilder::new()
+            .per_match(true)
+            .per_match_one_line(true)
+            .column(true)
+            .replacement(Some(b"$1".to_vec()))
+            .build(NoColor::new(vec![]));
+        SearcherBuilder::new()
+            .line_number(true)
+            .multi_line(true)
+            .build()
+            .search_reader(
+                &matcher,
+                haystack.as_bytes(),
+                printer.sink(&matcher),
+            )
+            .unwrap();
+
+        let got = printer_contents(&mut printer);
+        let expected = "1:5:foo a\n3:5:bar b\n";
+        assert_eq_printed!(expected, got);
+    }
+
+    #[test]
+    fn replacement_multi_line_expanding_and_empty() {
+        let haystack = "X\na\nX\nb\n";
+        let matcher = RegexMatcher::new(r"X\n(.)").unwrap();
+        let mut printer = StandardBuilder::new()
+            .byte_offset(true)
+            .replacement(Some(b"1\n$1".to_vec()))
+            .build(NoColor::new(vec![]));
+        SearcherBuilder::new()
+            .line_number(true)
+            .multi_line(true)
+            .build()
+            .search_reader(
+                &matcher,
+                haystack.as_bytes(),
+                printer.sink(&matcher),
+            )
+            .unwrap();
+        assert_eq_printed!(
+            "1:0:1\n2:2:a\n3:4:1\n4:6:b\n",
+            printer_contents(&mut printer)
+        );
+
+        let haystack = "foo X\na\nbar X\nb\n";
+        let matcher = RegexMatcher::new(r"X\n").unwrap();
+        let mut printer = StandardBuilder::new()
+            .byte_offset(true)
+            .replacement(Some(b"".to_vec()))
+            .build(NoColor::new(vec![]));
+        SearcherBuilder::new()
+            .line_number(true)
+            .multi_line(true)
+            .build()
+            .search_reader(
+                &matcher,
+                haystack.as_bytes(),
+                printer.sink(&matcher),
+            )
+            .unwrap();
+        assert_eq_printed!(
+            "1:0:foo \n3:8:bar \n",
+            printer_contents(&mut printer)
+        );
     }
 }
