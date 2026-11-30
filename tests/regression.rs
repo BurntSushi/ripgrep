@@ -1908,3 +1908,37 @@ rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
             .stdout()
     );
 });
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3508
+rgtest!(r3508_multiline_passthru_replace, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("test", "a\n  b\nc\n");
+    cmd.args(&[
+        "--multiline",
+        "--passthru",
+        "--line-number",
+        "--trim",
+        "--replace=%",
+        r"a\n|c\n",
+        "test",
+    ]);
+    eqnice!("1:%  b\n3:%\n", cmd.stdout());
+});
+
+rgtest!(
+    r3508_multiline_passthru_replace_pcre2,
+    |dir: Dir, mut cmd: TestCommand| {
+        if !dir.is_pcre2() {
+            return;
+        }
+        dir.create("test", "a\nb\n");
+        cmd.args(&[
+            "--multiline",
+            "--passthru",
+            "--no-line-number",
+            "--replace=%",
+            r"(?<=[^\n])\n[ \t]*(?!\n|$)",
+            "test",
+        ]);
+        eqnice!("a%b\n", cmd.stdout());
+    }
+);
