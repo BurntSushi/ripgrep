@@ -1908,3 +1908,36 @@ rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
             .stdout()
     );
 });
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3635
+//
+// A replacement changes the length of the buffer the printer works with, so
+// the byte offset and column reported for each match have to come from the
+// original haystack, not from the replaced one.
+rgtest!(r3635_byte_offset, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("t6", "a a\na\n");
+    eqnice!(
+        "1:0:XXXXXXXXXX\n1:2:XXXXXXXXXX\n2:4:XXXXXXXXXX\n",
+        cmd.arg("--no-filename")
+            .arg("--only-matching")
+            .arg("--byte-offset")
+            .arg("--line-number")
+            .arg("--replace=XXXXXXXXXX")
+            .arg("a")
+            .arg("t6")
+            .stdout()
+    );
+});
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3635
+rgtest!(r3635_column, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("t6", "a a\na\n");
+    eqnice!(
+        "t6:1:1:XXXXXXXXXX XXXXXXXXXX\nt6:1:3:XXXXXXXXXX XXXXXXXXXX\nt6:2:1:XXXXXXXXXX\n",
+        cmd.arg("--vimgrep")
+            .arg("--replace=XXXXXXXXXX")
+            .arg("a")
+            .arg("t6")
+            .stdout()
+    );
+});

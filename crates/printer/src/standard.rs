@@ -1004,23 +1004,33 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         debug_assert!(!self.sunk.matches().is_empty());
         debug_assert!(!self.multi_line() || self.is_context());
 
+        // When a replacement is configured, `matches()` index the replaced
+        // buffer, so their offsets are not offsets into the input. The
+        // original matches are kept alongside; use those for the reported
+        // byte offset and column so they keep pointing into the input.
+        let originals = self.sunk.original_matches();
+        let input_start = |i: usize, m: &Match| -> usize {
+            originals.get(i).map_or(m.start(), |orig| orig.start())
+        };
         if self.config().only_matching {
-            for &m in self.sunk.matches() {
+            for (i, &m) in self.sunk.matches().iter().enumerate() {
+                let start = input_start(i, &m);
                 self.write_prelude(
-                    self.sunk.absolute_byte_offset() + m.start() as u64,
+                    self.sunk.absolute_byte_offset() + start as u64,
                     self.sunk.line_number(),
-                    Some(m.start() as u64 + 1),
+                    Some(start as u64 + 1),
                 )?;
 
                 let buf = &self.sunk.bytes()[m];
                 self.write_colored_line(&[Match::new(0, buf.len())], buf)?;
             }
         } else if self.config().per_match {
-            for &m in self.sunk.matches() {
+            for (i, &m) in self.sunk.matches().iter().enumerate() {
+                let start = input_start(i, &m);
                 self.write_prelude(
-                    self.sunk.absolute_byte_offset() + m.start() as u64,
+                    self.sunk.absolute_byte_offset() + start as u64,
                     self.sunk.line_number(),
-                    Some(m.start() as u64 + 1),
+                    Some(start as u64 + 1),
                 )?;
                 self.write_colored_line(&[m], self.sunk.bytes())?;
             }
