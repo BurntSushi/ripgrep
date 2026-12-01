@@ -1098,10 +1098,14 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         let line_term = self.searcher.line_terminator().as_byte();
         let spec = self.config().colors.matched();
         let bytes = self.sunk.bytes();
+        let orig_bytes = self.sunk.original_bytes();
         let matches = self.sunk.matches();
         let orig_matches = self.sunk.original_matches();
+        let replaced = self.sunk.is_replaced();
         let mut midx = 0;
         let mut count = 0;
+        let mut orig_pos = 0usize;
+        let mut orig_count = 0u64;
         let mut stepper = LineStep::new(line_term, 0, bytes.len());
         while let Some((start, end)) = stepper.next(bytes) {
             let mut line = Match::new(start, end);
@@ -1124,9 +1128,21 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                     line = line.with_start(upto);
                 } else {
                     let upto = cmp::min(line.end(), m.end());
+                    let line_offset = if replaced {
+                        let target = cmp::min(orig.start(), orig_bytes.len());
+                        while orig_pos < target {
+                            if orig_bytes[orig_pos] == line_term {
+                                orig_count += 1;
+                            }
+                            orig_pos += 1;
+                        }
+                        orig_count
+                    } else {
+                        count
+                    };
                     self.write_prelude(
                         self.sunk.absolute_byte_offset() + orig.start() as u64,
-                        self.sunk.line_number().map(|n| n + count),
+                        self.sunk.line_number().map(|n| n + line_offset),
                         Some(orig.start() as u64 + 1),
                     )?;
 
@@ -4135,7 +4151,37 @@ e
             )
             .unwrap();
         assert_eq_printed!(
-            "1:1:0:XXXXXXXXXX\n1:5:4:XXXXXXXXXX\n2:7:6:XXXXXXXXXX\n",
+            "1:1:0:XXXXXXXXXX\n2:5:4:XXXXXXXXXX\n3:7:6:XXXXXXXXXX\n",
+            printer_contents(&mut printer)
+        );
+
+        let matcher_nl = RegexMatcher::new(r"b\n|a").unwrap();
+        let nl_haystack = "ab ab ab\nab\nzz ab\n";
+        let mut printer = StandardBuilder::new()
+            .only_matching(true)
+            .column(true)
+            .byte_offset(true)
+            .replacement(Some(b"XXXXXXXXXX".to_vec()))
+            .build(NoColor::new(vec![]));
+        SearcherBuilder::new()
+            .line_number(true)
+            .multi_line(true)
+            .build()
+            .search_reader(
+                &matcher_nl,
+                nl_haystack.as_bytes(),
+                printer.sink(&matcher_nl),
+            )
+            .unwrap();
+        assert_eq_printed!(
+            "1:1:0:XXXXXXXXXX\n\
+             1:4:3:XXXXXXXXXX\n\
+             1:7:6:XXXXXXXXXX\n\
+             1:8:7:XXXXXXXXXX\n\
+             2:10:9:XXXXXXXXXX\n\
+             2:11:10:XXXXXXXXXX\n\
+             3:16:15:XXXXXXXXXX\n\
+             3:17:16:XXXXXXXXXX\n",
             printer_contents(&mut printer)
         );
 
