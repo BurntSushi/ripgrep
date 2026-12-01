@@ -1106,6 +1106,8 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         let mut count = 0;
         let mut orig_pos = 0usize;
         let mut orig_count = 0u64;
+        let mut last_midx: Option<usize> = None;
+        let mut within_match = 0u64;
         let mut stepper = LineStep::new(line_term, 0, bytes.len());
         while let Some((start, end)) = stepper.next(bytes) {
             let mut line = Match::new(start, end);
@@ -1129,14 +1131,28 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                 } else {
                     let upto = cmp::min(line.end(), m.end());
                     let line_offset = if replaced {
-                        let target = cmp::min(orig.start(), orig_bytes.len());
-                        while orig_pos < target {
+                        if last_midx != Some(midx) {
+                            last_midx = Some(midx);
+                            within_match = 0;
+                        } else {
+                            within_match += 1;
+                        }
+                        let orig_start =
+                            cmp::min(orig.start(), orig_bytes.len());
+                        while orig_pos < orig_start {
                             if orig_bytes[orig_pos] == line_term {
                                 orig_count += 1;
                             }
                             orig_pos += 1;
                         }
+                        let orig_end = cmp::min(orig.end(), orig_bytes.len());
+                        let orig_match_newlines =
+                            orig_bytes[orig_start..orig_end]
+                                .iter()
+                                .filter(|&&b| b == line_term)
+                                .count() as u64;
                         orig_count
+                            + cmp::min(within_match, orig_match_newlines)
                     } else {
                         count
                     };
