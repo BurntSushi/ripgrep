@@ -313,15 +313,10 @@ impl<W: WriteColor> SearchWorker<W> {
                 ),
             )
         })?;
-        let result = self.search_reader(path, &mut rdr).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("preprocessor command failed: '{cmd:?}': {err}"),
-            )
-        });
+        let (search_result, command_error) =
+            self.search_reader_keeping_command_error(path, &mut rdr)?;
         let close_result = rdr.close();
-        let search_result = result?;
-        close_result?;
+        report_command_failure(path, command_error, close_result);
         Ok(search_result)
     }
 
@@ -333,10 +328,10 @@ impl<W: WriteColor> SearchWorker<W> {
             return self.search_path(path);
         };
         let mut rdr = decomp_builder.build(path)?;
-        let result = self.search_reader(path, &mut rdr);
+        let (search_result, command_error) =
+            self.search_reader_keeping_command_error(path, &mut rdr)?;
         let close_result = rdr.close();
-        let search_result = result?;
-        close_result?;
+        report_command_failure(path, command_error, close_result);
         Ok(search_result)
     }
 
@@ -365,10 +360,10 @@ impl<W: WriteColor> SearchWorker<W> {
         else {
             return self.search_path(path);
         };
-        let result = self.search_reader(path, &mut rdr);
+        let (search_result, command_error) =
+            self.search_reader_keeping_command_error(path, &mut rdr)?;
         let close_result = rdr.close();
-        let search_result = result?;
-        close_result?;
+        report_command_failure(path, command_error, close_result);
         Ok(search_result)
     }
 
@@ -406,6 +401,66 @@ impl<W: WriteColor> SearchWorker<W> {
             #[cfg(feature = "pcre2")]
             PCRE2(ref m) => search_reader(m, searcher, printer, path, rdr),
         }
+    }
+
+    /// Search a command's stdout, then keep matches even if the command exits
+    /// non-zero after producing that stdout.
+    ///
+    /// `CommandReader` turns that exit status into a read error at EOF. Letting
+    /// it abort the searcher skips `Sink::finish`, so `--count` and `--stats`
+    /// drop matches that were already found.
+    fn search_reader_keeping_command_error<R: io::Read>(
+        &mut self,
+        path: &Path,
+        rdr: &mut R,
+    ) -> io::Result<(SearchResult, Option<io::Error>)> {
+        let mut finishing =
+            FinishAfterCommandError { inner: rdr, error: None };
+        let search_result = self.search_reader(path, &mut finishing)?;
+        Ok((search_result, finishing.error))
+    }
+}
+
+/// A reader that turns a command failure at EOF into a normal end of stream.
+struct FinishAfterCommandError<R> {
+    inner: R,
+    error: Option<io::Error>,
+}
+
+impl<R: io::Read> io::Read for FinishAfterCommandError<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.error.is_some() {
+            return Ok(0);
+        }
+        match self.inner.read(buf) {
+            Ok(nread) => Ok(nread),
+            Err(err) => {
+                self.error = Some(err);
+                Ok(0)
+            }
+        }
+    }
+}
+
+fn report_command_failure(
+    path: &Path,
+    read_error: Option<io::Error>,
+    close_result: io::Result<()>,
+) {
+    if let Some(err) = read_error {
+        err_message!(
+            "{}: {}",
+            crate::messages::stderr_path(path).display(),
+            err
+        );
+        return;
+    }
+    if let Err(err) = close_result {
+        err_message!(
+            "{}: {}",
+            crate::messages::stderr_path(path).display(),
+            err
+        );
     }
 }
 
