@@ -1231,3 +1231,27 @@ rgtest!(color_background_cleanup, |dir: Dir, _: TestCommand| {
         }
     }
 });
+
+// See: https://github.com/BurntSushi/ripgrep/issues/1791
+rgtest!(f1791_smart_case_per_pattern, |dir: Dir, _: TestCommand| {
+    dir.create("haystack", "Abc\nabc\nBCD\n");
+    dir.create("patterns", "Abc\nbcd\n");
+
+    let expected = "Abc\nBCD\n";
+
+    let mut cmd = dir.command();
+    cmd.args(&["-S", "-e", "Abc", "-e", "bcd", "haystack"]);
+    eqnice!(expected, cmd.stdout());
+
+    let mut cmd = dir.command();
+    cmd.args(&["-S", "-e", "bcd", "-e", "Abc", "haystack"]);
+    eqnice!(expected, cmd.stdout());
+
+    let mut cmd = dir.command();
+    cmd.args(&["-S", "-F", "-e", "Abc", "-e", "bcd", "haystack"]);
+    eqnice!(expected, cmd.stdout());
+
+    let mut cmd = dir.command();
+    cmd.args(&["-S", "-f", "patterns", "haystack"]);
+    eqnice!(expected, cmd.stdout());
+});

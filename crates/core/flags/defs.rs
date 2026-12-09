@@ -6528,7 +6528,9 @@ impl Flag for SmartCase {
     fn doc_long(&self) -> &'static str {
         r"
 This flag instructs ripgrep to searches case insensitively if the pattern is
-all lowercase. Otherwise, ripgrep will search case sensitively.
+all lowercase. Otherwise, ripgrep will search case sensitively. When multiple
+patterns are provided (for example, via \flag{regexp} or \flag{file}), smart
+case is evaluated independently for each pattern.
 .sp
 A pattern is considered all lowercase if both of the following rules hold:
 .sp

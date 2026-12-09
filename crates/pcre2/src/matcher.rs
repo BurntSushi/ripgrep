@@ -46,13 +46,26 @@ impl RegexMatcherBuilder {
         &self,
         patterns: &[P],
     ) -> Result<RegexMatcher, Error> {
-        let mut builder = self.builder.clone();
         let mut pats = Vec::with_capacity(patterns.len());
         for p in patterns.iter() {
-            pats.push(if self.fixed_strings {
-                format!("(?:{})", pcre2::escape(p.as_ref()))
+            let p = p.as_ref();
+            let smart_case_insensitive = self.case_smart
+                && !if self.fixed_strings {
+                    p.chars().any(char::is_uppercase)
+                } else {
+                    has_uppercase_literal(p)
+                };
+            let escaped;
+            let pat = if self.fixed_strings {
+                escaped = pcre2::escape(p);
+                escaped.as_str()
             } else {
-                format!("(?:{})", p.as_ref())
+                p
+            };
+            pats.push(if smart_case_insensitive {
+                format!("(?i:{})", pat)
+            } else {
+                format!("(?:{})", pat)
             });
         }
         let mut singlepat = if patterns.is_empty() {
@@ -61,9 +74,6 @@ impl RegexMatcherBuilder {
         } else {
             pats.join("|")
         };
-        if self.case_smart && !has_uppercase_literal(&singlepat) {
-            builder.caseless(true);
-        }
         if self.whole_line {
             singlepat = format!(r"(?m:^)(?:{})(?m:$)", singlepat);
         } else if self.word {
@@ -73,7 +83,7 @@ impl RegexMatcherBuilder {
             singlepat = format!(r"(?<!\w)(?:{})(?!\w)", singlepat);
         }
         log::trace!("final regex: {:?}", singlepat);
-        builder.build(&singlepat).map_err(Error::regex).map(|regex| {
+        self.builder.build(&singlepat).map_err(Error::regex).map(|regex| {
             let mut names = HashMap::new();
             for (i, name) in regex.capture_names().iter().enumerate() {
                 if let Some(ref name) = *name {
@@ -486,6 +496,43 @@ mod tests {
         let matcher =
             RegexMatcherBuilder::new().case_smart(true).build(r"aBc").unwrap();
         assert!(!matcher.is_match(b"ABC").unwrap());
+    }
+
+    // Test that smart case evaluates multiple patterns independently.
+    #[test]
+    fn case_smart_many() {
+        let matcher = RegexMatcherBuilder::new()
+            .case_smart(true)
+            .build_many(&["Abc", "bcd"])
+            .unwrap();
+        assert!(matcher.is_match(b"Abc").unwrap());
+        assert!(!matcher.is_match(b"abc").unwrap());
+        assert!(matcher.is_match(b"BCD").unwrap());
+
+        let matcher = RegexMatcherBuilder::new()
+            .case_smart(true)
+            .build_many(&["bcd", "Abc"])
+            .unwrap();
+        assert!(matcher.is_match(b"Abc").unwrap());
+        assert!(!matcher.is_match(b"abc").unwrap());
+        assert!(matcher.is_match(b"BCD").unwrap());
+
+        let matcher = RegexMatcherBuilder::new()
+            .case_smart(true)
+            .fixed_strings(true)
+            .build_many(&["Abc", "bcd"])
+            .unwrap();
+        assert!(matcher.is_match(b"Abc").unwrap());
+        assert!(!matcher.is_match(b"abc").unwrap());
+        assert!(matcher.is_match(b"BCD").unwrap());
+
+        let matcher = RegexMatcherBuilder::new()
+            .caseless(true)
+            .case_smart(true)
+            .build_many(&["Abc", "bcd"])
+            .unwrap();
+        assert!(matcher.is_match(b"abc").unwrap());
+        assert!(matcher.is_match(b"BCD").unwrap());
     }
 
     // Test that finding candidate lines works as expected.
