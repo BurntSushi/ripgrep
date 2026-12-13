@@ -2,7 +2,7 @@
 Provides completions for ripgrep's CLI for the bash shell.
 */
 
-use crate::flags::defs::FLAGS;
+use crate::flags::{CompletionType, defs::FLAGS};
 
 const TEMPLATE_FULL: &'static str = "
 _rg() {
@@ -56,6 +56,13 @@ const TEMPLATE_CASE_CHOICES: &'static str = "
           ;;
 ";
 
+const TEMPLATE_CASE_FILETYPES: &'static str = "
+        !FLAG!)
+          COMPREPLY=($(compgen -W \"$(rg --type-list | cut -d: -f1)\" -- \"${cur}\"))
+          return 0
+          ;;
+";
+
 /// Generate completions for Bash.
 ///
 /// Note that these completions are based on what was produced for ripgrep <=13
@@ -81,11 +88,15 @@ pub(crate) fn generate() -> String {
 
     let mut cases = String::new();
     for flag in FLAGS.iter() {
-        let template = if !flag.doc_choices().is_empty() {
-            let choices = flag.doc_choices().join(" ");
-            TEMPLATE_CASE_CHOICES.trim_end().replace("!CHOICES!", &choices)
-        } else {
-            TEMPLATE_CASE.trim_end().to_string()
+        let template = match flag.completion_type() {
+            CompletionType::Filetype => {
+                TEMPLATE_CASE_FILETYPES.trim_end().to_string()
+            }
+            _ if !flag.doc_choices().is_empty() => {
+                let choices = flag.doc_choices().join(" ");
+                TEMPLATE_CASE_CHOICES.trim_end().replace("!CHOICES!", &choices)
+            }
+            _ => TEMPLATE_CASE.trim_end().to_string(),
         };
         let name = format!("--{}", flag.name_long());
         cases.push_str(&template.replace("!FLAG!", &name));
