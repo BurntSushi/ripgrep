@@ -1105,7 +1105,7 @@ impl WalkBuilder {
     /// that we only do it once.
     fn get_or_set_current_dir(&self) -> Option<&Path> {
         let result = self.global_gitignores_relative_to.get_or_init(|| {
-            let result = std::env::current_dir().map_err(Arc::new);
+            let result = discover_current_dir().map_err(Arc::new);
             match result {
                 Ok(ref path) => {
                     log::trace!(
@@ -1132,6 +1132,37 @@ impl WalkBuilder {
             .map(|cwd| self.ig_builder.build_with_cwd(Some(cwd.to_path_buf())))
             .unwrap_or_else(|| self.ig_builder.build())
     }
+}
+
+/// Discover the current working directory.
+///
+/// This defers to the standard library, but that fails when the process
+/// CWD was deleted or is otherwise inaccessible (for example, under a
+/// sandbox that denies reading it). In that case, fall back to the `PWD`
+/// environment variable, which shells keep pointing at the (possibly
+/// deleted) CWD. Only an absolute `PWD` is trusted, since a relative one
+/// cannot be resolved without knowing the CWD it is relative to.
+fn discover_current_dir() -> std::io::Result<PathBuf> {
+    match std::env::current_dir() {
+        Ok(cwd) => Ok(cwd),
+        Err(err) => match pwd_fallback(std::env::var_os("PWD")) {
+            Some(cwd) => {
+                log::debug!(
+                    "failed to find CWD ({err}), \
+                     falling back to PWD: {}",
+                    cwd.display()
+                );
+                Ok(cwd)
+            }
+            None => Err(err),
+        },
+    }
+}
+
+/// Extract a usable CWD from a `PWD` environment variable value.
+fn pwd_fallback(pwd: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let pwd = PathBuf::from(pwd?);
+    if pwd.is_absolute() { Some(pwd) } else { None }
 }
 
 /// Walk is a recursive directory iterator over file paths in one or more
@@ -2267,7 +2298,7 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
-    use super::{DirEntry, WalkBuilder, WalkState};
+    use super::{DirEntry, WalkBuilder, WalkState, pwd_fallback};
     use crate::tests::TempDir;
 
     fn wfile<P: AsRef<Path>>(path: P, contents: &str) {
@@ -2443,6 +2474,18 @@ mod tests {
         let mut builder = WalkBuilder::new(td.path());
         assert!(builder.add_ignore(&igpath).is_none());
         assert_paths(td.path(), &builder, &["bar", "a", "a/bar"]);
+    }
+
+    #[test]
+    fn pwd_fallback_requires_absolute_path() {
+        let absolute = std::env::current_dir().unwrap().join("deleted-cwd");
+        assert_eq!(
+            pwd_fallback(Some(absolute.clone().into_os_string())),
+            Some(absolute)
+        );
+        assert_eq!(pwd_fallback(Some("relative/cwd".into())), None);
+        assert_eq!(pwd_fallback(Some("".into())), None);
+        assert_eq!(pwd_fallback(None), None);
     }
 
     #[test]
