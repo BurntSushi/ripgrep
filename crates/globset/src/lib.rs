@@ -493,6 +493,7 @@ impl GlobSet {
         let mut exts = ExtensionStrategy::new();
         let mut prefixes = MultiStrategyBuilder::new();
         let mut suffixes = MultiStrategyBuilder::new();
+        let mut components = LiteralStrategy::new();
         let mut required_exts = RequiredExtensionStrategyBuilder::new();
         let mut base_regexes = MultiStrategyBuilder::new();
         let mut regexes = MultiStrategyBuilder::new();
@@ -516,7 +517,7 @@ impl GlobSet {
                 }
                 MatchStrategy::Suffix { suffix, component } => {
                     if component {
-                        lits.add(i, suffix[1..].to_string());
+                        components.add(i, suffix[1..].to_string());
                     }
                     suffixes.add(i, suffix);
                 }
@@ -561,7 +562,9 @@ impl GlobSet {
             strats.push(GlobSetMatchStrategy::Literal(lits));
         }
         if !suffixes.is_empty() {
-            strats.push(GlobSetMatchStrategy::Suffix(suffixes.suffix()));
+            strats.push(GlobSetMatchStrategy::Suffix(
+                suffixes.suffix(components),
+            ));
         }
         if !prefixes.is_empty() {
             strats.push(GlobSetMatchStrategy::Prefix(prefixes.prefix()));
@@ -797,6 +800,14 @@ impl LiteralStrategy {
         }
     }
 
+    /// Returns the number of globs whose literal is equal to the path given.
+    fn match_count(&self, path: &[u8]) -> usize {
+        if !self.may_match_length(path.len()) {
+            return 0;
+        }
+        self.literals.get(path).map_or(0, |hits| hits.len())
+    }
+
     /// Returns whether a length could match, allowing collisions modulo 64.
     fn may_match_length(&self, len: usize) -> bool {
         self.lengths & (1 << (len % 64)) != 0
@@ -891,10 +902,17 @@ struct SuffixStrategy {
     matcher: AhoCorasick,
     map: Vec<usize>,
     longest: usize,
+    /// The suffixes that must start at a path component, without their leading
+    /// `/`. e.g., `**/foo/bar` has the suffix `/foo/bar`, but it also needs to
+    /// match the entire path `foo/bar`.
+    components: LiteralStrategy,
 }
 
 impl SuffixStrategy {
     fn is_match(&self, candidate: &Candidate<'_>) -> bool {
+        if self.components.is_match(&candidate.path) {
+            return true;
+        }
         let path = candidate.path_suffix(self.longest);
         for m in self.matcher.find_overlapping_iter(path) {
             if m.end() == path.len() {
@@ -906,9 +924,11 @@ impl SuffixStrategy {
 
     fn matches_all(&self, candidate: &Candidate<'_>) -> bool {
         let path = candidate.path_suffix(self.longest);
-        let mut count = 0;
-        // If all the suffixes match, we should get exactly one match
-        // for each suffix at the end.
+        // If all the suffixes match, we should get exactly one match for each
+        // suffix, either at the end or against the entire path. A single glob
+        // can't match both ways, since its suffix is one byte longer than its
+        // component literal.
+        let mut count = self.components.match_count(&candidate.path);
         for m in self.matcher.find_overlapping_iter(path) {
             if m.end() == path.len() {
                 count += 1;
@@ -922,6 +942,7 @@ impl SuffixStrategy {
         candidate: &Candidate<'_>,
         matches: &mut Vec<usize>,
     ) {
+        self.components.matches_into(&candidate.path, matches);
         let path = candidate.path_suffix(self.longest);
         for m in self.matcher.find_overlapping_iter(path) {
             if m.end() == path.len() {
@@ -1077,8 +1098,9 @@ impl MultiStrategyBuilder {
         }
     }
 
-    fn suffix(self) -> SuffixStrategy {
+    fn suffix(self, components: LiteralStrategy) -> SuffixStrategy {
         SuffixStrategy {
+            components,
             matcher: AhoCorasick::new(&self.literals).unwrap(),
             map: self.map,
             longest: self.longest,
@@ -1293,6 +1315,24 @@ mod tests {
 
         assert!(!set.matches_all("foo.rs"));
         assert!(!set.matches_all("as"));
+    }
+
+    #[test]
+    fn matches_all_component_suffix() {
+        let set = build_glob_set(&["**/b/c"]);
+        assert!(set.matches_all("b/c"));
+        assert!(set.matches_all("a/b/c"));
+        assert!(!set.matches_all("ab/c"));
+
+        let set = build_glob_set(&["**/b/c", "**/a/b/c", "*/c"]);
+        assert!(set.matches_all("a/b/c"));
+        assert!(set.matches_all("z/a/b/c"));
+        assert!(!set.matches_all("b/c"));
+        assert!(!set.matches_all("za/b/c"));
+
+        let set = build_glob_set(&["b/c", "**/b/c"]);
+        assert!(set.matches_all("b/c"));
+        assert!(!set.matches_all("a/b/c"));
     }
 
     #[test]
