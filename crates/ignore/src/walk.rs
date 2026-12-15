@@ -616,6 +616,7 @@ impl WalkBuilder {
         let follow_links = self.follow_links;
         let max_depth = self.max_depth;
         let min_depth = self.min_depth;
+        let same_file_system = self.same_file_system;
         let sorter = self.sorter.clone();
         let its = self
             .paths
@@ -624,30 +625,16 @@ impl WalkBuilder {
                 if p == Path::new("-") {
                     (p.to_path_buf(), None)
                 } else {
-                    let mut wd = WalkDir::new(p);
-                    wd = wd.follow_links(follow_links || p.is_file());
-                    wd = wd.same_file_system(self.same_file_system);
-                    if let Some(max_depth) = max_depth {
-                        wd = wd.max_depth(max_depth);
-                    }
-                    if let Some(min_depth) = min_depth {
-                        wd = wd.min_depth(min_depth);
-                    }
-                    if let Some(ref sorter) = sorter {
-                        match sorter.clone() {
-                            Sorter::ByName(cmp) => {
-                                wd = wd.sort_by(move |a, b| {
-                                    cmp(a.file_name(), b.file_name())
-                                });
-                            }
-                            Sorter::ByPath(cmp) => {
-                                wd = wd.sort_by(move |a, b| {
-                                    cmp(a.path(), b.path())
-                                });
-                            }
-                        }
-                    }
-                    (p.to_path_buf(), Some(WalkEventIter::from(wd)))
+                    let it = open_walkdir(
+                        p,
+                        0,
+                        follow_links,
+                        min_depth,
+                        max_depth,
+                        same_file_system,
+                        sorter.as_ref(),
+                    );
+                    (p.to_path_buf(), Some(it))
                 }
             })
             .collect::<Vec<_>>()
@@ -655,11 +642,16 @@ impl WalkBuilder {
         let ig_root = self.build_ignore();
         Walk {
             its,
-            it: None,
+            stack: Vec::new(),
             ig_root: ig_root.clone(),
             ig: ig_root.clone(),
+            follow_links: self.follow_links,
+            min_depth: self.min_depth,
             max_depth: self.max_depth,
             max_filesize: self.max_filesize,
+            same_file_system: self.same_file_system,
+            root_device: None,
+            sorter: self.sorter.clone(),
             skip: self.skip.clone(),
             filter: self.filter.clone(),
         }
@@ -1142,11 +1134,20 @@ impl WalkBuilder {
 /// and precedence is explained in the documentation for `WalkBuilder`.
 pub struct Walk {
     its: std::vec::IntoIter<(PathBuf, Option<WalkEventIter>)>,
-    it: Option<WalkEventIter>,
+    /// Active walks. The last entry is the one currently being read.
+    /// Following a directory symlink pushes another walk so loop detection
+    /// stays in this crate instead of walkdir.
+    stack: Vec<WalkEventIter>,
     ig_root: Ignore,
     ig: Ignore,
+    follow_links: bool,
+    min_depth: Option<usize>,
     max_depth: Option<usize>,
     max_filesize: Option<u64>,
+    same_file_system: bool,
+    /// Device of the current root, set only when `same_file_system` is on.
+    root_device: Option<u64>,
+    sorter: Option<Sorter>,
     skip: Option<Arc<Handle>>,
     filter: Option<Filter>,
 }
@@ -1209,6 +1210,109 @@ impl Walk {
         }
         Ok(false)
     }
+
+    fn depth_base(&self) -> usize {
+        self.stack.last().map(|it| it.depth_base).unwrap_or(0)
+    }
+
+    fn skip_current_dir(&mut self) {
+        self.stack.last_mut().unwrap().it.skip_current_dir();
+    }
+
+    /// Minimum depth is applied by walkdir unless this walk follows
+    /// links itself. In that case shallow symlinks must still be seen so
+    /// they can be descended into, and yields are filtered here.
+    fn suppress_for_min_depth(&self, depth: usize) -> bool {
+        self.follow_links && self.min_depth.is_some_and(|min| depth < min)
+    }
+
+    fn push_walk(&mut self, path: &Path, depth_base: usize) {
+        let it = open_walkdir(
+            path,
+            depth_base,
+            self.follow_links,
+            self.min_depth,
+            self.max_depth,
+            self.same_file_system,
+            self.sorter.as_ref(),
+        );
+        self.stack.push(it);
+    }
+
+    /// Follow a symlink that walkdir left unfollowed.
+    ///
+    /// `None` means the caller should keep iterating: the link was skipped,
+    /// or a directory walk was pushed and will yield the directory itself.
+    fn follow_symlink(
+        &mut self,
+        ent: walkdir::DirEntry,
+        depth: usize,
+    ) -> Option<Result<DirEntry, Error>> {
+        let path = ent.path().to_path_buf();
+        let raw = match DirEntryRaw::from_path(depth, path.clone(), true) {
+            Ok(raw) => raw,
+            Err(err) => {
+                let link = match DirEntryRaw::from_symlink(depth, &path) {
+                    Ok(raw) => DirEntry::new_raw(raw, None),
+                    Err(_) => return Some(Err(err)),
+                };
+                // Roots are never skipped, matching walkdir's error path.
+                if depth > 0 && should_skip_entry(&self.ig, &link) {
+                    return None;
+                }
+                return Some(Err(err));
+            }
+        };
+        let dent = DirEntry::new_raw(raw, None);
+        if !dent.is_dir() {
+            return self.finish_entry(dent, depth);
+        }
+        if let Err(err) = check_symlink_loop(&self.ig, dent.path(), depth) {
+            return Some(Err(err));
+        }
+        let at_max = self.max_depth.is_some_and(|max| depth >= max);
+        let leaves_device = if let Some(root_device) = self.root_device {
+            match is_same_file_system(root_device, dent.path()) {
+                Ok(same) => !same,
+                Err(err) => return Some(Err(err)),
+            }
+        } else {
+            false
+        };
+        if at_max || leaves_device {
+            return self.finish_entry(dent, depth);
+        }
+        let path = dent.path().to_path_buf();
+        self.push_walk(&path, depth);
+        None
+    }
+
+    /// Yield `dent`, or skip it when ignore rules or `min_depth` say so.
+    fn finish_entry(
+        &self,
+        dent: DirEntry,
+        depth: usize,
+    ) -> Option<Result<DirEntry, Error>> {
+        match self.skip_entry(&dent) {
+            Err(err) => Some(Err(err)),
+            Ok(true) => None,
+            Ok(false) if self.suppress_for_min_depth(depth) => None,
+            Ok(false) => Some(Ok(dent)),
+        }
+    }
+
+    fn wrap_walkdir(
+        &self,
+        ent: walkdir::DirEntry,
+        depth: usize,
+    ) -> Result<DirEntry, Error> {
+        if self.depth_base() == 0 {
+            return Ok(DirEntry::new_walkdir(ent, None));
+        }
+        let link = ent.file_type().is_symlink();
+        let raw = DirEntryRaw::from_path(depth, ent.into_path(), link)?;
+        Ok(DirEntry::new_raw(raw, None))
+    }
 }
 
 impl Iterator for Walk {
@@ -1217,16 +1321,25 @@ impl Iterator for Walk {
     #[inline(always)]
     fn next(&mut self) -> Option<Result<DirEntry, Error>> {
         loop {
-            let ev = match self.it.as_mut().and_then(|it| it.next()) {
+            let ev = match self.stack.last_mut().and_then(|it| it.next()) {
                 Some(ev) => ev,
                 None => {
+                    self.stack.pop();
+                    if !self.stack.is_empty() {
+                        continue;
+                    }
                     match self.its.next() {
                         None => return None,
                         Some((_, None)) => {
                             return Some(Ok(DirEntry::new_stdin()));
                         }
                         Some((path, Some(it))) => {
-                            self.it = Some(it);
+                            self.root_device = if self.same_file_system {
+                                device_num(&path).ok()
+                            } else {
+                                None
+                            };
+                            self.stack.push(it);
                             if path.is_dir() {
                                 let (ig, err) = self.ig_root.add_parents(path);
                                 self.ig = ig;
@@ -1265,13 +1378,27 @@ impl Iterator for Walk {
                     self.ig = self.ig.parent().unwrap();
                 }
                 Ok(WalkEvent::Dir(ent)) => {
-                    let mut ent = DirEntry::new_walkdir(ent, None);
+                    let depth = ent.depth() + self.depth_base();
+                    // `WalkEventIter` will emit `Exit` for this directory.
+                    // A failed stat still has to push an ignore frame so
+                    // that `Exit` does not pop the parent frame.
+                    let dir_path = ent.path().to_path_buf();
+                    let mut ent = match self.wrap_walkdir(ent, depth) {
+                        Ok(ent) => ent,
+                        Err(err) => {
+                            self.skip_current_dir();
+                            let (igtmp, _) =
+                                self.ig.add_child_with_entries(&dir_path, &[]);
+                            self.ig = igtmp;
+                            return Some(Err(err));
+                        }
+                    };
                     let should_skip = match self.skip_entry(&ent) {
                         Err(err) => return Some(Err(err)),
                         Ok(should_skip) => should_skip,
                     };
                     if should_skip {
-                        self.it.as_mut().unwrap().it.skip_current_dir();
+                        self.skip_current_dir();
                         // Still need to push this on the stack because
                         // we'll get a WalkEvent::Exit event for this dir.
                         // Its ignore files cannot apply to any visited entry.
@@ -1280,22 +1407,35 @@ impl Iterator for Walk {
                         self.ig = igtmp;
                         continue;
                     }
-                    let (igtmp, err) = if self.max_depth == Some(ent.depth()) {
+                    let (igtmp, err) = if self.max_depth == Some(depth) {
                         self.ig.add_child_with_entries(ent.path(), &[])
                     } else {
                         self.ig.add_child(ent.path())
                     };
                     self.ig = igtmp;
                     ent.err = err;
+                    if self.suppress_for_min_depth(depth) {
+                        continue;
+                    }
                     return Some(Ok(ent));
                 }
                 Ok(WalkEvent::File(ent)) => {
-                    let ent = DirEntry::new_walkdir(ent, None);
+                    let depth = ent.depth() + self.depth_base();
+                    if self.follow_links && ent.file_type().is_symlink() {
+                        if let Some(result) = self.follow_symlink(ent, depth) {
+                            return Some(result);
+                        }
+                        continue;
+                    }
+                    let ent = match self.wrap_walkdir(ent, depth) {
+                        Ok(ent) => ent,
+                        Err(err) => return Some(Err(err)),
+                    };
                     let should_skip = match self.skip_entry(&ent) {
                         Err(err) => return Some(Err(err)),
                         Ok(should_skip) => should_skip,
                     };
-                    if should_skip {
+                    if should_skip || self.suppress_for_min_depth(depth) {
                         continue;
                     }
                     return Some(Ok(ent));
@@ -1312,7 +1452,11 @@ impl std::iter::FusedIterator for Walk {}
 /// one of three types: directory, file or "exit." An "exit" event means that
 /// the entire contents of a directory have been enumerated.
 struct WalkEventIter {
+    /// Depth of the walkdir iterator, used only to synthesize exits.
     depth: usize,
+    /// Added to walkdir's depth so nested symlink walks keep the depth of
+    /// the parent traversal.
+    depth_base: usize,
     it: walkdir::IntoIter,
     next: Option<Result<walkdir::DirEntry, walkdir::Error>>,
 }
@@ -1324,10 +1468,47 @@ enum WalkEvent {
     Exit,
 }
 
-impl From<WalkDir> for WalkEventIter {
-    fn from(it: WalkDir) -> WalkEventIter {
-        WalkEventIter { depth: 0, it: it.into_iter(), next: None }
+/// Build a walkdir iterator for one root or one followed directory symlink.
+///
+/// When `follow_links` is set, directory symlinks below the root are not
+/// handed to walkdir. walkdir opens every ancestor while checking for
+/// loops, and a parent that is searchable but not readable fails that
+/// open. `Walk` follows those links and checks loops itself.
+fn open_walkdir(
+    path: &Path,
+    depth_base: usize,
+    follow_links: bool,
+    min_depth: Option<usize>,
+    max_depth: Option<usize>,
+    same_file_system: bool,
+    sorter: Option<&Sorter>,
+) -> WalkEventIter {
+    let mut wd = WalkDir::new(path);
+    // A file root is still followed so the file itself is searched. Child
+    // links are followed by `Walk` when `follow_links` is set.
+    wd = wd.follow_links(path.is_file());
+    wd = wd.same_file_system(same_file_system);
+    if let Some(max_depth) = max_depth {
+        wd = wd.max_depth(max_depth.saturating_sub(depth_base));
     }
+    // Shallow entries have to be visited so a symlink above `min_depth`
+    // can still be followed. `Walk` drops the entries it should not yield.
+    if !follow_links {
+        if let Some(min_depth) = min_depth {
+            wd = wd.min_depth(min_depth);
+        }
+    }
+    if let Some(sorter) = sorter {
+        match sorter.clone() {
+            Sorter::ByName(cmp) => {
+                wd = wd.sort_by(move |a, b| cmp(a.file_name(), b.file_name()));
+            }
+            Sorter::ByPath(cmp) => {
+                wd = wd.sort_by(move |a, b| cmp(a.path(), b.path()));
+            }
+        }
+    }
+    WalkEventIter { depth: 0, depth_base, it: wd.into_iter(), next: None }
 }
 
 impl Iterator for WalkEventIter {
@@ -2089,9 +2270,6 @@ fn check_symlink_loop(
     child_path: &Path,
     child_depth: usize,
 ) -> Result<(), Error> {
-    let hchild = Handle::from_path(child_path).map_err(|err| {
-        Error::from(err).with_path(child_path).with_depth(child_depth)
-    })?;
     // Note that this deliberately does not stop at the root of the
     // traversal. A symlink resolving to a directory *above* the root is also
     // a loop, since the target contains the root, so descending into it leads
@@ -2100,11 +2278,30 @@ fn check_symlink_loop(
     // second, after everything above the root has already been walked once.
     // The base matcher is excluded: it is not a directory in the traversal
     // and its path may be empty.
+    #[cfg(unix)]
+    {
+        check_symlink_loop_unix(ig_parent, child_path, child_depth)
+    }
+    #[cfg(not(unix))]
+    {
+        check_symlink_loop_open(ig_parent, child_path, child_depth)
+    }
+}
+
+#[cfg(not(unix))]
+fn check_symlink_loop_open(
+    ig_parent: &Ignore,
+    child_path: &Path,
+    child_depth: usize,
+) -> Result<(), Error> {
+    let child = Handle::from_path(child_path).map_err(|err| {
+        Error::from(err).with_path(child_path).with_depth(child_depth)
+    })?;
     for ig in ig_parent.parents().take_while(|ig| !ig.is_root()) {
-        let h = Handle::from_path(ig.path()).map_err(|err| {
+        let ancestor = Handle::from_path(ig.path()).map_err(|err| {
             Error::from(err).with_path(child_path).with_depth(child_depth)
         })?;
-        if hchild == h {
+        if child == ancestor {
             return Err(Error::Loop {
                 ancestor: ig.path().to_path_buf(),
                 child: child_path.to_path_buf(),
@@ -2113,6 +2310,67 @@ fn check_symlink_loop(
         }
     }
     Ok(())
+}
+
+/// Like `check_symlink_loop_open`, but a directory that cannot be opened
+/// is identified with `stat` instead.
+///
+/// Opening a directory requires read permission. Search permission is
+/// enough to traverse it and to `stat` it. A parent in that state used to
+/// surface as "permission denied" on an unrelated symlink that `--follow`
+/// was descending into.
+#[cfg(unix)]
+fn check_symlink_loop_unix(
+    ig_parent: &Ignore,
+    child_path: &Path,
+    child_depth: usize,
+) -> Result<(), Error> {
+    let Some(child) = directory_id(child_path).map_err(|err| {
+        Error::from(err).with_path(child_path).with_depth(child_depth)
+    })?
+    else {
+        // The target cannot be identified. It also cannot be descended
+        // into, so missing a loop here does not walk forever.
+        return Ok(());
+    };
+    for ig in ig_parent.parents().take_while(|ig| !ig.is_root()) {
+        let same = directory_id(ig.path())
+            .map_err(|err| {
+                Error::from(err).with_path(child_path).with_depth(child_depth)
+            })?
+            .is_some_and(|ancestor| ancestor == child);
+        if same {
+            return Err(Error::Loop {
+                ancestor: ig.path().to_path_buf(),
+                child: child_path.to_path_buf(),
+            }
+            .with_depth(child_depth));
+        }
+    }
+    Ok(())
+}
+
+/// Device and inode of a directory, without requiring read permission.
+///
+/// `None` means the path exists only in the sense that both `open` and
+/// `stat` were denied. Callers treat that as "not the same directory".
+#[cfg(unix)]
+fn directory_id(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    match Handle::from_path(path) {
+        Ok(handle) => Ok(Some((handle.dev(), handle.ino()))),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            match fs::metadata(path) {
+                Ok(md) => Ok(Some((md.dev(), md.ino()))),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 // Before calling this function, make sure that you ensure that is really
@@ -2737,13 +2995,9 @@ mod tests {
         let root = td.path().join("root");
         let mut builder = WalkBuilder::new(&root);
         assert_paths(&root, &builder, &["deep", "deep/up", "file"]);
-        // Only asserted for the parallel walker. `Walk` delegates loop
-        // detection to walkdir, which is responsible for its own check.
-        //
         // Without the check, this also yields everything reachable from `td`,
         // including `deep/up/outside/stray`.
-        let got = walk_collect_parallel(&root, builder.follow_links(true));
-        assert_eq!(got, mkpaths(&["deep", "file"]));
+        assert_paths(&root, &builder.follow_links(true), &["deep", "file"]);
     }
 
     // The ancestors of the root are needed for loop detection even when no
@@ -2768,8 +3022,7 @@ mod tests {
             .git_global(false)
             .git_exclude(false)
             .require_git(false);
-        let got = walk_collect_parallel(&root, &builder);
-        assert_eq!(got, mkpaths(&["deep", "file"]));
+        assert_paths(&root, &builder, &["deep", "file"]);
     }
 
     // Only ancestors are loops. A symlink to a directory outside the root
@@ -2790,6 +3043,77 @@ mod tests {
             &builder.follow_links(true),
             &["link", "link/stray"],
         );
+    }
+
+    // A parent that is searchable but not readable (mode 0311) cannot be
+    // opened. Loop detection must stat it instead, or `--follow` fails on
+    // a symlink that does not point at that parent.
+    #[cfg(unix)]
+    #[test]
+    fn follow_symlink_under_unreadable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tmpdir();
+        let outer = td.path().join("outer");
+        let project = outer.join("project");
+        mkdirp(project.join("real"));
+        wfile(project.join("real/file.txt"), "x");
+        symlink("real", project.join("link"));
+
+        let mut perms = fs::metadata(&outer).unwrap().permissions();
+        perms.set_mode(0o311);
+        fs::set_permissions(&outer, perms).unwrap();
+        let _restore = ResetMode(&outer);
+
+        let mut builder = WalkBuilder::new(&project);
+        builder
+            .follow_links(true)
+            .parents(false)
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .require_git(false);
+        assert_eq!(0, walk_error_count(&builder), "single threaded");
+        assert_eq!(0, walk_error_count_parallel(&builder), "parallel");
+        assert_paths(
+            &project,
+            &builder,
+            &["link", "link/file.txt", "real", "real/file.txt"],
+        );
+    }
+
+    // The same unreadable parent is a real loop when the symlink points at
+    // it. That must be reported as a loop, found via stat, not as a
+    // permission error that drops the rest of the walk.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_through_unreadable_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tmpdir();
+        let outer = td.path().join("outer");
+        let project = outer.join("project");
+        mkdirp(project.join("real"));
+        wfile(project.join("real/file.txt"), "x");
+        symlink("..", project.join("up"));
+
+        let mut perms = fs::metadata(&outer).unwrap().permissions();
+        perms.set_mode(0o311);
+        fs::set_permissions(&outer, perms).unwrap();
+        let _restore = ResetMode(&outer);
+
+        let mut builder = WalkBuilder::new(&project);
+        builder
+            .follow_links(true)
+            .parents(false)
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .require_git(false);
+        assert_loop_error(&builder);
+        assert_paths(&project, &builder, &["real", "real/file.txt"]);
     }
 
     // It's a little tricky to test the 'same_file_system' option since
@@ -2944,6 +3268,58 @@ mod tests {
             }
             Box::new(|_| WalkState::Continue)
         });
+    }
+
+    /// Restores a directory to mode 0755 so temporary-directory cleanup can
+    /// delete it after a test chmods it to something unlistable.
+    #[cfg(unix)]
+    struct ResetMode<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl Drop for ResetMode<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let Ok(md) = fs::metadata(self.0) else { return };
+            let mut perms = md.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(self.0, perms);
+        }
+    }
+
+    /// The walk reported exactly one symlink-loop error and no I/O error.
+    fn assert_loop_error(builder: &WalkBuilder) {
+        let mut saw = false;
+        for result in builder.build() {
+            let Err(err) = result else { continue };
+            assert!(!err.is_io(), "single threaded: {err}");
+            assert!(
+                err.to_string().contains("File system loop found"),
+                "single threaded: {err}"
+            );
+            assert!(!saw, "single threaded: more than one loop");
+            saw = true;
+        }
+        assert!(saw, "single threaded: missing loop error");
+
+        let saw = Arc::new(Mutex::new(false));
+        builder.build_parallel().run(|| {
+            let saw = saw.clone();
+            Box::new(move |result| {
+                if let Err(err) = result {
+                    assert!(!err.is_io(), "parallel: {err}");
+                    assert!(
+                        err.to_string().contains("File system loop found"),
+                        "parallel: {err}"
+                    );
+                    let mut saw = saw.lock().unwrap();
+                    assert!(!*saw, "parallel: more than one loop");
+                    *saw = true;
+                }
+                WalkState::Continue
+            })
+        });
+        assert!(*saw.lock().unwrap(), "parallel: missing loop error");
     }
 
     /// Returns the number of errors yielded by the single threaded walker.
