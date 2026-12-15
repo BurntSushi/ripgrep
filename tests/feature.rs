@@ -722,6 +722,12 @@ rgtest!(f917_trim_max_columns_normal, |dir: Dir, mut cmd: TestCommand| {
     eqnice!(expected, cmd.stdout());
 });
 
+rgtest!(f917_trim_max_columns_color, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("haystack", "          abc\n");
+    cmd.args(&["--trim", "-M10", "--color=always", "abc"]);
+    assert!(cmd.stdout().contains("abc"));
+});
+
 rgtest!(f917_trim_max_columns_matches, |dir: Dir, mut cmd: TestCommand| {
     const HAYSTACK: &str = "     0123456789abcdefghijklmnopqrstuvwxyz";
     dir.create("haystack", HAYSTACK);
