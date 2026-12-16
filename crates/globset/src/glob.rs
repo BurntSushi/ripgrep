@@ -1050,7 +1050,12 @@ impl<'a> Parser<'a> {
         let mut first = true;
         let mut in_range = false;
         loop {
-            let Some(c) = self.bump() else {
+            let mut c = self.bump();
+            let escaped = self.opts.backslash_escape && c == Some('\\');
+            if escaped {
+                c = self.bump();
+            }
+            let Some(c) = c else {
                 return if self.opts.allow_unclosed_class == true {
                     self.chars = saved_chars;
                     self.cur = saved_cur;
@@ -1063,14 +1068,14 @@ impl<'a> Parser<'a> {
                 };
             };
             match c {
-                ']' => {
+                ']' if !escaped => {
                     if first {
                         ranges.push((']', ']'));
                     } else {
                         break;
                     }
                 }
-                '-' => {
+                '-' if !escaped => {
                     if first {
                         ranges.push(('-', '-'));
                     } else if in_range {
@@ -1087,7 +1092,7 @@ impl<'a> Parser<'a> {
                 // Check for POSIX character class syntax: [[:name:]]
                 // We expand these directly into char ranges at parse
                 // time so that Token::Class remains unchanged.
-                '[' if !in_range && self.peek() == Some(':') => {
+                '[' if !escaped && !in_range && self.peek() == Some(':') => {
                     if let Some(class_ranges) = self.try_parse_posix_class() {
                         ranges.extend(class_ranges);
                         in_range = false;
@@ -1421,6 +1426,7 @@ mod tests {
     syntaxerr!(err_unclosed2, "[]", ErrorKind::UnclosedClass);
     syntaxerr!(err_unclosed3, "[!", ErrorKind::UnclosedClass);
     syntaxerr!(err_unclosed4, "[!]", ErrorKind::UnclosedClass);
+    syntaxerr!(err_unclosed5, r"[a\", ErrorKind::UnclosedClass);
     syntaxerr!(err_range1, "[z-a]", ErrorKind::InvalidRange('z', 'a'));
     syntaxerr!(err_range2, "[z--]", ErrorKind::InvalidRange('z', '-'));
     syntaxerr!(err_alt1, "{a,b", ErrorKind::UnclosedAlternates);
@@ -1680,6 +1686,10 @@ mod tests {
     matches!(matchbackslash7, "\\a", "a");
     #[cfg(not(unix))]
     matches!(matchbackslash8, "\\a", "/a");
+    matches!(matchbackslash9, r"[\]]", "]", BSESC);
+    matches!(matchbackslash10, r"[a\-c]", "-", BSESC);
+    matches!(matchbackslash11, r"[a-\c]", "b", BSESC);
+    matches!(matchbackslash12, r"[\[:alpha:]]", "[]", BSESC);
 
     nmatches!(matchnot1, "a*b*c", "abcd");
     nmatches!(matchnot2, "abc*abc*abc", "abcabcabcabcabcabcabca");
@@ -1724,6 +1734,8 @@ mod tests {
     nmatches!(matchnot28, "a[^0-9]b", "a9b");
     nmatches!(matchnot29, "[^-]", "-");
     nmatches!(matchnot30, "some/*/needle.txt", "some/needle.txt");
+    nmatches!(matchnot31, r"[a\-c]", "b", BSESC);
+    nmatches!(matchnot32, r"[\]]", r"\]", BSESC);
     nmatches!(
         matchrec31,
         "some/*/needle.txt",
