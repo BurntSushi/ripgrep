@@ -1908,3 +1908,47 @@ rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
             .stdout()
     );
 });
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3656
+#[cfg(unix)]
+rgtest!(r3656_ignore_file_deleted_cwd, |dir: Dir, mut cmd: TestCommand| {
+    if crate::util::is_cross() {
+        return;
+    }
+    dir.create_dir("gone");
+    dir.create_dir("tree");
+    dir.create("tree/keep.txt", "");
+    dir.create("tree/skip.txt", "");
+    dir.create("custom.ignore", "skip.txt\n");
+
+    let root = dir.path().canonicalize().unwrap();
+    let gone = root.join("gone");
+    let tree = root.join("tree");
+    let keep = tree.join("keep.txt");
+
+    // Make getcwd fail in the child only. The CLI can still use PWD.
+    let rg = cmd.cmd();
+    let output = std::process::Command::new("sh")
+        .current_dir(&gone)
+        .env("PWD", &gone)
+        .env_remove("RIPGREP_CONFIG_PATH")
+        .arg("-c")
+        .arg(r#"rmdir "$PWD" && exec "$@""#)
+        .arg("sh")
+        .arg(rg.get_program())
+        .args(rg.get_args())
+        .args(["--no-ignore", "--ignore-file"])
+        .arg(root.join("custom.ignore"))
+        .arg("--files")
+        .arg(tree)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(!gone.exists());
+    eqnice!("", String::from_utf8_lossy(&output.stderr));
+    eqnice!(
+        format!("{}\n", keep.display()),
+        String::from_utf8_lossy(&output.stdout)
+    );
+});
