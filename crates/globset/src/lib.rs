@@ -493,6 +493,7 @@ impl GlobSet {
         let mut exts = ExtensionStrategy::new();
         let mut prefixes = MultiStrategyBuilder::new();
         let mut suffixes = MultiStrategyBuilder::new();
+        let mut component_suffixes = MultiStrategyBuilder::new();
         let mut required_exts = RequiredExtensionStrategyBuilder::new();
         let mut base_regexes = MultiStrategyBuilder::new();
         let mut regexes = MultiStrategyBuilder::new();
@@ -516,9 +517,10 @@ impl GlobSet {
                 }
                 MatchStrategy::Suffix { suffix, component } => {
                     if component {
-                        lits.add(i, suffix[1..].to_string());
+                        component_suffixes.add(i, suffix[1..].to_string());
+                    } else {
+                        suffixes.add(i, suffix);
                     }
-                    suffixes.add(i, suffix);
                 }
                 MatchStrategy::RequiredExtension(ext) => {
                     required_exts.add(i, ext, p.regex().to_owned());
@@ -544,12 +546,12 @@ impl GlobSet {
             base_lits.literals.len(),
             exts.0.len(),
             prefixes.literals.len(),
-            suffixes.literals.len(),
+            suffixes.literals.len() + component_suffixes.literals.len(),
             required_exts.0.len(),
             base_regexes.literals.len(),
             regexes.literals.len()
         );
-        let mut strats = Vec::with_capacity(8);
+        let mut strats = Vec::with_capacity(9);
         // Only add strategies that are populated
         if !exts.0.is_empty() {
             strats.push(GlobSetMatchStrategy::Extension(exts));
@@ -561,7 +563,11 @@ impl GlobSet {
             strats.push(GlobSetMatchStrategy::Literal(lits));
         }
         if !suffixes.is_empty() {
-            strats.push(GlobSetMatchStrategy::Suffix(suffixes.suffix()));
+            strats.push(GlobSetMatchStrategy::Suffix(suffixes.suffix(false)));
+        }
+        if !component_suffixes.is_empty() {
+            let strat = component_suffixes.suffix(true);
+            strats.push(GlobSetMatchStrategy::Suffix(strat));
         }
         if !prefixes.is_empty() {
             strats.push(GlobSetMatchStrategy::Prefix(prefixes.prefix()));
@@ -891,30 +897,19 @@ struct SuffixStrategy {
     matcher: AhoCorasick,
     map: Vec<usize>,
     longest: usize,
+    /// Whether every suffix must begin a path component. That is, it must
+    /// either start the path or immediately follow a `/`.
+    component: bool,
 }
 
 impl SuffixStrategy {
     fn is_match(&self, candidate: &Candidate<'_>) -> bool {
-        let path = candidate.path_suffix(self.longest);
-        for m in self.matcher.find_overlapping_iter(path) {
-            if m.end() == path.len() {
-                return true;
-            }
-        }
-        false
+        self.find_iter(candidate).next().is_some()
     }
 
     fn matches_all(&self, candidate: &Candidate<'_>) -> bool {
-        let path = candidate.path_suffix(self.longest);
-        let mut count = 0;
-        // If all the suffixes match, we should get exactly one match
-        // for each suffix at the end.
-        for m in self.matcher.find_overlapping_iter(path) {
-            if m.end() == path.len() {
-                count += 1;
-            }
-        }
-        count == self.map.len()
+        // Each suffix can match at most once, since it must end the path.
+        self.find_iter(candidate).count() == self.map.len()
     }
 
     fn matches_into(
@@ -922,12 +917,24 @@ impl SuffixStrategy {
         candidate: &Candidate<'_>,
         matches: &mut Vec<usize>,
     ) {
-        let path = candidate.path_suffix(self.longest);
-        for m in self.matcher.find_overlapping_iter(path) {
-            if m.end() == path.len() {
-                matches.push(self.map[m.pattern()]);
-            }
-        }
+        matches.extend(self.find_iter(candidate));
+    }
+
+    /// Returns the global index of every suffix of the candidate's path.
+    fn find_iter<'a>(
+        &'a self,
+        candidate: &'a Candidate<'_>,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let path = &*candidate.path;
+        let suffix = candidate.path_suffix(self.longest);
+        let offset = path.len() - suffix.len();
+        self.matcher.find_overlapping_iter(suffix).filter_map(move |m| {
+            let start = offset + m.start();
+            let starts_component =
+                !self.component || start == 0 || path[start - 1] == b'/';
+            (m.end() == suffix.len() && starts_component)
+                .then(|| self.map[m.pattern()])
+        })
     }
 }
 
@@ -1077,11 +1084,12 @@ impl MultiStrategyBuilder {
         }
     }
 
-    fn suffix(self) -> SuffixStrategy {
+    fn suffix(self, component: bool) -> SuffixStrategy {
         SuffixStrategy {
             matcher: AhoCorasick::new(&self.literals).unwrap(),
             map: self.map,
             longest: self.longest,
+            component,
         }
     }
 
@@ -1293,6 +1301,17 @@ mod tests {
 
         assert!(!set.matches_all("foo.rs"));
         assert!(!set.matches_all("as"));
+
+        // A suffix following `**/` matches either the entire path or a
+        // suffix of it that begins a path component.
+        let set = build_glob_set(&["**/b/main.rs", "**/main.rs", "*.rs"]);
+
+        for path in ["b/main.rs", "a/b/main.rs"] {
+            assert_eq!(set.matches(path), vec![0, 1, 2]);
+            assert!(set.matches_all(path), "{path}");
+        }
+        assert_eq!(set.matches("ab/main.rs"), vec![1, 2]);
+        assert!(!set.matches_all("ab/main.rs"));
     }
 
     #[test]
