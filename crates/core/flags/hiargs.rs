@@ -898,6 +898,7 @@ impl HiArgs {
         for path in self.paths.paths.iter().skip(1) {
             builder.add(path);
         }
+        builder.current_dir(&self.cwd);
         if !self.no_ignore_files {
             for path in self.ignore_file.iter() {
                 if let Some(err) = builder.add_ignore(path) {
@@ -921,8 +922,7 @@ impl HiArgs {
             .git_ignore(!self.no_ignore_vcs)
             .git_exclude(!self.no_ignore_vcs && !self.no_ignore_exclude)
             .require_git(!self.no_require_git)
-            .ignore_case_insensitive(self.ignore_file_case_insensitive)
-            .current_dir(&self.cwd);
+            .ignore_case_insensitive(self.ignore_file_case_insensitive);
         if !self.no_ignore_dot {
             builder.add_custom_ignore_filename(".rgignore");
         }
