@@ -1908,3 +1908,22 @@ rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
             .stdout()
     );
 });
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3667
+rgtest!(r3667, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("unicode.txt", "🦀🦀abcdefgh\n");
+    eqnice!(
+        "unicode.txt:1:9:🦀🦀abcdefgh\n",
+        cmd.args(["--color=never", "--column", "abcdefgh"]).stdout()
+    );
+
+    let mut cmd = dir.command();
+    cmd.args(["--color=always", "--hyperlink-format=vscode", "abcdefgh"]);
+    let got = cmd.stdout();
+    let uri = got
+        .split_once("\x1b]8;;")
+        .and_then(|(_, rest)| rest.split_once("\x1b\\"))
+        .map(|(uri, _)| uri)
+        .expect("expected an OSC-8 hyperlink");
+    assert!(uri.ends_with(":1:5"), "unexpected hyperlink URI: {uri:?}");
+});
