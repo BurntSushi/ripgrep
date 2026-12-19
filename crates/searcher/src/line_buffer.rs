@@ -75,7 +75,7 @@ impl BinaryDetection {
     fn is_quit(&self) -> bool {
         match *self {
             BinaryDetection::Quit(_) => true,
-            _ => false,
+            BinaryDetection::None | BinaryDetection::Convert(_) => false,
         }
     }
 }
