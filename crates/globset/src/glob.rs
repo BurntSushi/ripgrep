@@ -1097,6 +1097,23 @@ impl<'a> Parser<'a> {
                         in_range = false;
                     }
                 }
+                '\\' if self.opts.backslash_escape => {
+                    let Some(escaped) = self.bump() else {
+                        return Err(self.error(ErrorKind::DanglingEscape));
+                    };
+                    if in_range {
+                        // invariant: in_range is only set when there is
+                        // already at least one character seen.
+                        add_to_last_range(
+                            &self.glob,
+                            ranges.last_mut().unwrap(),
+                            escaped,
+                        )?;
+                    } else {
+                        ranges.push((escaped, escaped));
+                    }
+                    in_range = false;
+                }
                 c => {
                     if in_range {
                         // invariant: in_range is only set when there is
@@ -1416,6 +1433,43 @@ mod tests {
     // Invalid POSIX class name: consumed up to ':]', '[' pushed as
     // literal in the bracket expression, the bracket closes at next ']'.
     syntax!(posix7, "[[:bogus:]]", vec![rclass(&[('[', '[')])]);
+
+    // Backslash escapes inside a bracket expression (#3668).
+    fn glob_with_escapes(pat: &str) -> Glob {
+        GlobBuilder::new(pat).backslash_escape(true).build().unwrap()
+    }
+
+    #[test]
+    fn cls_escape_dash() {
+        let glob = glob_with_escapes(r"[a\-z]");
+        assert_eq!(
+            vec![rclass(&[('a', 'a'), ('-', '-'), ('z', 'z')])],
+            glob.tokens.0
+        );
+    }
+
+    #[test]
+    fn cls_escape_close_bracket() {
+        let glob = glob_with_escapes(r"[\]x]");
+        assert_eq!(vec![rclass(&[(']', ']'), ('x', 'x')])], glob.tokens.0);
+    }
+
+    #[test]
+    fn cls_escape_dash_matches() {
+        let matcher = glob_with_escapes(r"[a\-z].txt").compile_matcher();
+        assert!(matcher.is_match("a.txt"));
+        assert!(matcher.is_match("-.txt"));
+        assert!(matcher.is_match("z.txt"));
+        assert!(!matcher.is_match("m.txt"));
+        assert!(!matcher.is_match("_.txt"));
+    }
+
+    #[test]
+    fn cls_escape_close_bracket_matches() {
+        let matcher = glob_with_escapes(r"[\]].txt").compile_matcher();
+        assert!(matcher.is_match("].txt"));
+        assert!(!matcher.is_match(r"\].txt"));
+    }
 
     syntaxerr!(err_unclosed1, "[", ErrorKind::UnclosedClass);
     syntaxerr!(err_unclosed2, "[]", ErrorKind::UnclosedClass);
