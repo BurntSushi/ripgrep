@@ -71,6 +71,7 @@ impl HyperlinkConfig {
 pub struct HyperlinkFormat {
     parts: Vec<Part>,
     is_line_dependent: bool,
+    uses_utf16_columns: bool,
 }
 
 impl HyperlinkFormat {
@@ -93,6 +94,11 @@ impl HyperlinkFormat {
     /// Returns true if the format can produce line-dependent hyperlinks.
     pub(crate) fn is_line_dependent(&self) -> bool {
         self.is_line_dependent
+    }
+
+    /// Returns true if the format's column values use UTF-16 code units.
+    pub(crate) fn uses_utf16_columns(&self) -> bool {
+        self.uses_utf16_columns
     }
 }
 
@@ -435,7 +441,24 @@ impl FormatBuilder {
         Ok(HyperlinkFormat {
             parts: self.parts.clone(),
             is_line_dependent: self.parts.contains(&Part::Line),
+            uses_utf16_columns: self.parts.contains(&Part::Column)
+                && self.uses_utf16_columns(),
         })
+    }
+
+    /// Returns true if the format's scheme uses UTF-16 column values.
+    fn uses_utf16_columns(&self) -> bool {
+        let Some(Part::Text(prefix)) = self.parts.first() else {
+            return false;
+        };
+        let Some(colon) = prefix.find_byte(b':') else {
+            return false;
+        };
+        let scheme = &prefix[..colon];
+        scheme.eq_ignore_ascii_case(b"vscode")
+            || scheme.eq_ignore_ascii_case(b"vscode-insiders")
+            || scheme.eq_ignore_ascii_case(b"vscodium")
+            || scheme.eq_ignore_ascii_case(b"cursor")
     }
 
     /// Validate that the format is well-formed.
@@ -1001,6 +1024,24 @@ mod tests {
         assert!(HyperlinkFormat::from_str("file").is_ok());
         assert!(HyperlinkFormat::from_str("none").is_ok());
         assert!(HyperlinkFormat::from_str("none").unwrap().is_empty());
+    }
+
+    #[test]
+    fn vscode_formats_use_utf16_columns() {
+        for format in [
+            "vscode",
+            "vscode-insiders",
+            "vscodium",
+            "cursor",
+            "VSCODE://file{path}:{line}:{column}",
+        ] {
+            let format = HyperlinkFormat::from_str(format).unwrap();
+            assert!(format.uses_utf16_columns(), "{format}");
+        }
+        for format in ["zed", "foo://{path}:{line}:{column}"] {
+            let format = HyperlinkFormat::from_str(format).unwrap();
+            assert!(!format.uses_utf16_columns(), "{format}");
+        }
     }
 
     #[test]
