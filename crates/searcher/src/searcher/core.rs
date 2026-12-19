@@ -209,7 +209,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         let binary_byte = match self.config.binary.0 {
             BinaryDetection::Quit(b) => b,
             BinaryDetection::Convert(b) => b,
-            _ => return Ok(false),
+            BinaryDetection::None => return Ok(false),
         };
         if let Some(i) = buf[*range].find_byte(binary_byte) {
             let offset = range.start() + i;
