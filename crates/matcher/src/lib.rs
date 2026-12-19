@@ -261,7 +261,7 @@ impl LineTerminator {
     /// last byte is `\n`.
     #[inline]
     pub fn is_suffix(&self, slice: &[u8]) -> bool {
-        slice.last().map_or(false, |&b| b == self.as_byte())
+        slice.last().is_some_and(|&b| b == self.as_byte())
     }
 }
 
