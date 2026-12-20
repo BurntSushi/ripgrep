@@ -592,6 +592,8 @@ impl<W: WriteColor> Standard<W> {
         (supports_color && match_colored)
         // The column feature requires finding the position of the first match.
         || self.config.column
+        // Hyperlinks with column values require finding the first match.
+        || self.config.hyperlink.format().is_column_dependent()
         // Requires finding each match for performing replacement.
         || self.config.replacement.is_some()
         // Emitting a line for each match requires finding each match.

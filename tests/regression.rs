@@ -1926,4 +1926,25 @@ rgtest!(r3667, |dir: Dir, mut cmd: TestCommand| {
         .map(|(uri, _)| uri)
         .expect("expected an OSC-8 hyperlink");
     assert!(uri.ends_with(":1:5"), "unexpected hyperlink URI: {uri:?}");
+
+    for format in ["vscode", "vscode-insiders", "vscodium", "cursor"] {
+        let mut cmd = dir.command();
+        cmd.args([
+            "--color=always",
+            "--colors=match:none",
+            "--hyperlink-format",
+            format,
+            "abcdefgh",
+        ]);
+        let got = cmd.stdout();
+        let uri = got
+            .split_once("\x1b]8;;")
+            .and_then(|(_, rest)| rest.split_once("\x1b\\"))
+            .map(|(uri, _)| uri)
+            .expect("expected an OSC-8 hyperlink");
+        assert!(
+            uri.ends_with(":1:5"),
+            "{format}: unexpected hyperlink URI: {uri:?}"
+        );
+    }
 });

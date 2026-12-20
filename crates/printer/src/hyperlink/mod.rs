@@ -96,6 +96,11 @@ impl HyperlinkFormat {
         self.is_line_dependent
     }
 
+    /// Returns true if the format can produce column-dependent hyperlinks.
+    pub(crate) fn is_column_dependent(&self) -> bool {
+        self.parts.contains(&Part::Column)
+    }
+
     /// Returns true if the format's column values use UTF-16 code units.
     pub(crate) fn uses_utf16_columns(&self) -> bool {
         self.uses_utf16_columns
