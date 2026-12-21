@@ -164,6 +164,8 @@ impl GlobMatcher {
 struct GlobStrategic {
     /// The match strategy to use.
     strategy: MatchStrategy,
+    /// Whether literal matches ignore ASCII case.
+    case_insensitive: bool,
     /// The pattern, as a compiled regex.
     re: Regex,
 }
@@ -178,11 +180,20 @@ impl GlobStrategic {
     /// Tests whether the given path matches this pattern or not.
     fn is_match_candidate(&self, candidate: &Candidate<'_>) -> bool {
         let byte_path = &*candidate.path;
+        let literal_matches = |lit: &str, path: &[u8]| {
+            if self.case_insensitive {
+                lit.as_bytes().eq_ignore_ascii_case(path)
+            } else {
+                lit.as_bytes() == path
+            }
+        };
 
         match self.strategy {
-            MatchStrategy::Literal(ref lit) => lit.as_bytes() == byte_path,
+            MatchStrategy::Literal(ref lit) => literal_matches(lit, byte_path),
             MatchStrategy::BasenameLiteral(ref lit) => {
-                lit.as_bytes() == &*candidate.basename
+                let basename =
+                    candidate.basename_for_literal(self.case_insensitive);
+                literal_matches(lit, basename)
             }
             MatchStrategy::Extension(ref ext) => {
                 ext.as_bytes() == &*candidate.ext
@@ -201,7 +212,7 @@ impl GlobStrategic {
                 &*candidate.ext == ext && self.re.is_match(byte_path)
             }
             MatchStrategy::BasenameRegex(_) => {
-                self.re.is_match(candidate.basename_for_regex())
+                self.re.is_match(candidate.basename_with_parent())
             }
             MatchStrategy::Regex => self.re.is_match(byte_path),
         }
@@ -311,7 +322,11 @@ impl Glob {
             _ => &self.re,
         };
         let re = new_regex(pattern).expect("regex compilation shouldn't fail");
-        GlobStrategic { strategy, re }
+        GlobStrategic {
+            strategy,
+            case_insensitive: self.case_insensitive(),
+            re,
+        }
     }
 
     /// Returns the original glob pattern used to build this pattern.
@@ -337,18 +352,29 @@ impl Glob {
         &self.re
     }
 
-    /// Returns the pattern as a literal if and only if the pattern must match
-    /// an entire path exactly.
+    /// Whether this pattern ignores ASCII case.
+    pub(crate) fn case_insensitive(&self) -> bool {
+        self.opts.case_insensitive
+    }
+
+    /// Returns a literal if the pattern matches the entire path according
+    /// to this glob's case sensitivity.
     ///
     /// The basic format of these patterns is `{literal}`.
     fn literal(&self) -> Option<String> {
-        if self.opts.case_insensitive {
-            return None;
-        }
+        self.literal_from_tokens(&self.tokens)
+    }
+
+    /// Extracts a non-empty literal, folding only ASCII since our regexes
+    /// disable Unicode mode with `(?-u)`.
+    fn literal_from_tokens(&self, tokens: &[Token]) -> Option<String> {
         let mut lit = String::new();
-        for t in &*self.tokens {
+        for t in tokens {
             let Token::Literal(c) = *t else { return None };
             lit.push(c);
+        }
+        if self.opts.case_insensitive {
+            lit.make_ascii_lowercase();
         }
         if lit.is_empty() { None } else { Some(lit) }
     }
@@ -569,16 +595,7 @@ impl Glob {
     /// The basic format of these patterns is `**/{literal}`, where `{literal}`
     /// does not contain a path separator.
     fn basename_literal(&self) -> Option<String> {
-        if self.opts.case_insensitive {
-            return None;
-        }
-        let tokens = self.basename_tokens()?;
-        let mut lit = String::new();
-        for t in tokens {
-            let Token::Literal(c) = *t else { return None };
-            lit.push(c);
-        }
-        Some(lit)
+        self.literal_from_tokens(self.basename_tokens()?)
     }
 
     /// Returns a regex for the basename when it determines the whole match.
@@ -1637,6 +1654,16 @@ mod tests {
     matches!(matchcasei2, "aBcDeFg", "abcdefg", CASEI);
     matches!(matchcasei3, "aBcDeFg", "ABCDEFG", CASEI);
     matches!(matchcasei4, "aBcDeFg", "AbCdEfG", CASEI);
+    matches!(casei_literal_path, "Src/FOO", "sRC/foo", CASEI);
+    nmatches!(casei_literal_miss, "Src/FOO", "src/fob", CASEI);
+    nmatches!(casei_literal_anchored, "FOO", "bar/foo", CASEI);
+    matches!(casei_basename, "**/FOO", "bar/foo", CASEI);
+    matches!(casei_basename_exact, "**/FOO", "bar/FOO", CASEI);
+    nmatches!(casei_basename_miss, "**/FOO", "bar/fooo", CASEI);
+    matches!(casei_basename_parent, "**/..", "bar/..", CASEI);
+    matches!(casei_non_ascii_exact, "Ä.TXT", "Ä.txt", CASEI);
+    nmatches!(casei_non_ascii_literal, "Ä", "ä", CASEI);
+    nmatches!(casei_non_ascii_basename, "**/É", "dir/é", CASEI);
 
     matches!(matchalt1, "a,b", "a,b");
     matches!(matchalt2, ",", ",");
@@ -1838,7 +1865,7 @@ mod tests {
     }
 
     literal!(extract_lit1, "foo", Some(s("foo")));
-    literal!(extract_lit2, "foo", None, CASEI);
+    literal!(extract_lit2, "FoO", Some(s("foo")), CASEI);
     literal!(extract_lit3, "/foo", Some(s("/foo")));
     literal!(extract_lit4, "/foo/", Some(s("/foo/")));
     literal!(extract_lit5, "/foo/bar", Some(s("/foo/bar")));
@@ -1853,8 +1880,8 @@ mod tests {
     );
     basetokens!(
         extract_basetoks2,
-        "**/foo",
-        Some(&*vec![Literal('f'), Literal('o'), Literal('o'),]),
+        "**/FoO",
+        Some(&*vec![Literal('F'), Literal('o'), Literal('O'),]),
         CASEI
     );
     basetokens!(
@@ -1908,6 +1935,7 @@ mod tests {
     baseliteral!(extract_baselit2, "foo", None);
     baseliteral!(extract_baselit3, "*foo", None);
     baseliteral!(extract_baselit4, "*/foo", None);
+    baseliteral!(extract_baselit5, "**/FoO", Some(s("foo")), CASEI);
 
     #[test]
     fn class_literal_separator() {
