@@ -1700,12 +1700,14 @@ mod tests {
     nmatches!(matchclass_bs_dash6, r"[a\-z].txt", r"\.txt", BSESC);
     matches!(matchclass_bs_close1, r"[\]].txt", "].txt", BSESC);
     nmatches!(matchclass_bs_close2, r"[\]].txt", r"\].txt", BSESC);
+    #[cfg(unix)]
     matches!(matchclass_bs_slash1, r"[\\].txt", r"\.txt", BSESC);
     nmatches!(matchclass_bs_slash2, r"[\\].txt", "a.txt", BSESC);
     matches!(matchclass_bs_range_start1, r"[\a-c].txt", "b.txt", BSESC);
     matches!(matchclass_bs_range_start2, r"[\-z].txt", "-.txt", BSESC);
     nmatches!(matchclass_bs_range_start3, r"[\-z].txt", "m.txt", BSESC);
     matches!(matchclass_bs_range_end1, r"[a-\z].txt", "m.txt", BSESC);
+    #[cfg(unix)]
     matches!(matchclass_bs_range_end2, r"[Z-\]].txt", r"\.txt", BSESC);
     matches!(matchclass_bs_range_end3, r"[Z-\]].txt", "].txt", BSESC);
     matches!(matchclass_bs_neg1, r"[\!a].txt", "!.txt", BSESC);
@@ -1714,8 +1716,10 @@ mod tests {
     nmatches!(matchclass_bs_neg4, r"[\^a].txt", "b.txt", BSESC);
     nmatches!(matchclass_bs_negated_close1, r"[!\]a].txt", "].txt", BSESC);
     matches!(matchclass_bs_negated_close2, r"[!\]a].txt", "b.txt", BSESC);
+    #[cfg(unix)]
     matches!(matchclass_bs_disabled1, r"[\]].txt", r"\].txt", NOBSESC);
     matches!(matchclass_bs_disabled2, r"[a\-z].txt", "m.txt", NOBSESC);
+    #[cfg(unix)]
     matches!(matchclass_bs_disabled3, r"[a\-z].txt", r"\.txt", NOBSESC);
 
     #[test]
