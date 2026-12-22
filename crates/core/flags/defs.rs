@@ -41,7 +41,7 @@ use super::CompletionType;
 /// The order of these flags matter. It determines the order of the flags in
 /// the generated documentation (`-h`, `--help` and the man page) within each
 /// category. (This is why the deprecated flags are last.)
-pub(super) const FLAGS: &[&dyn Flag] = &[
+pub(super) static FLAGS: &[&dyn Flag] = &[
     // -e/--regexp and -f/--file should come before anything else in the
     // same category.
     &Regexp,
