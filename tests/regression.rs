@@ -1908,3 +1908,42 @@ rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
             .stdout()
     );
 });
+
+// See: https://github.com/BurntSushi/ripgrep/issues/2779
+rgtest!(
+    r2779_multiline_replace_line_numbers,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create("haystack", "X\na\nX\nb\nX\nc\n");
+        eqnice!(
+            "1:0:a\n3:4:b\n5:8:c\n",
+            cmd.args(["-nUb", r"X\n(.)", "-r", "$1", "haystack"]).stdout()
+        );
+
+        dir.create(
+            "props",
+            "\
+:properties:
+:id: fnord
+:end:
+:properties:
+:id: boccob
+:end:
+:properties:
+:id: clowns
+:end:
+",
+        );
+        eqnice!(
+            "1:fnord\n4:boccob\n7:clowns\n",
+            dir.command()
+                .args([
+                    "-nU",
+                    r"^:properties:\n:id: (.*)\n:end:",
+                    "-r",
+                    "$1",
+                    "props",
+                ])
+                .stdout()
+        );
+    }
+);
