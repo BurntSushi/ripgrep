@@ -620,6 +620,22 @@ impl GlobSetBuilder {
     }
 }
 
+impl Extend<Glob> for GlobSetBuilder {
+    fn extend<T: IntoIterator<Item = Glob>>(&mut self, iter: T) {
+        for glob in iter {
+            self.add(glob);
+        }
+    }
+}
+
+impl FromIterator<Glob> for GlobSetBuilder {
+    fn from_iter<T: IntoIterator<Item = Glob>>(iter: T) -> GlobSetBuilder {
+        let mut builder = GlobSetBuilder::new();
+        builder.extend(iter);
+        builder
+    }
+}
+
 /// A candidate path for matching.
 ///
 /// All glob matching in this crate operates on `Candidate` values.
@@ -1219,6 +1235,32 @@ mod tests {
         assert!(!set.is_match(""));
         assert!(!set.is_match("a"));
         assert!(set.matches_all("a"));
+    }
+
+    #[test]
+    fn builder_from_iterator() {
+        let globs =
+            vec![Glob::new("*.rs").unwrap(), Glob::new("*.toml").unwrap()];
+        let set =
+            globs.into_iter().collect::<GlobSetBuilder>().build().unwrap();
+        assert!(set.is_match("foo.rs"));
+        assert!(set.is_match("foo.toml"));
+        assert!(!set.is_match("foo.c"));
+    }
+
+    #[test]
+    fn builder_extend() {
+        let mut builder = GlobSetBuilder::new();
+        builder.extend([
+            Glob::new("*.rs").unwrap(),
+            Glob::new("*.toml").unwrap(),
+        ]);
+        builder.add(Glob::new("*.c").unwrap());
+        let set = builder.build().unwrap();
+        assert!(set.is_match("foo.rs"));
+        assert!(set.is_match("foo.toml"));
+        assert!(set.is_match("foo.c"));
+        assert!(!set.is_match("foo.py"));
     }
 
     #[test]
