@@ -559,9 +559,12 @@ impl GitignoreBuilder {
         if line.as_bytes().last() == Some(&b'/') {
             glob.is_only_dir = true;
             line = &line[..line.len() - 1];
-            // If the slash was escaped, then remove the escape.
+            // If the slash was escaped, then remove the escape. Otherwise,
+            // the backslashes before it escape one another.
             // See: https://github.com/BurntSushi/ripgrep/issues/2236
-            if line.as_bytes().last() == Some(&b'\\') {
+            let escapes =
+                line.bytes().rev().take_while(|&b| b == b'\\').count();
+            if escapes % 2 == 1 {
                 line = &line[..line.len() - 1];
             }
         }
@@ -927,6 +930,16 @@ mod tests {
     ignored!(ig_bare_negation_cancels_ignore, ROOT, "*.tmp\n!", "a/x.tmp");
     ignored!(ig_ignore_after_bare_negation, ROOT, "!\n*.tmp", "a/x.tmp");
     not_ignored!(ig_bare_negation_only, ROOT, "!", "a/x.tmp");
+
+    // An escaped trailing slash still only matches directories. But when
+    // the backslash is itself escaped, it is part of the directory name.
+    ignored!(ig_escaped_trailing_slash, ROOT, r"foo\/", "foo", true);
+    not_ignored!(ig_escaped_trailing_slash_file, ROOT, r"foo\/", "foo");
+    #[cfg(unix)]
+    ignored!(ig_escaped_backslash_dir, ROOT, r"foo\\/", r"foo\", true);
+    #[cfg(unix)]
+    not_ignored!(ig_escaped_backslash_file, ROOT, r"foo\\/", r"foo\");
+    not_ignored!(ig_escaped_backslash_parent, ROOT, r"foo\\/", "foo", true);
 
     #[test]
     fn test_issue_2745() {
