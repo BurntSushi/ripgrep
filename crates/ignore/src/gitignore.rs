@@ -194,6 +194,12 @@ impl Gitignore {
         self.num_whitelists
     }
 
+    /// Returns the globs in this gitignore matcher, in the order they were
+    /// added.
+    pub fn globs(&self) -> &[Glob] {
+        &self.globs
+    }
+
     /// Returns whether the given path (file or directory) matched a pattern in
     /// this gitignore matcher.
     ///
@@ -387,6 +393,12 @@ impl GitignoreBuilder {
             case_insensitive: false,
             allow_unclosed_class: true,
         }
+    }
+
+    /// Returns the globs added to this builder so far, in the order they were
+    /// added.
+    pub fn globs(&self) -> &[Glob] {
+        &self.globs
     }
 
     /// Builds a new matcher from the globs added so far.
@@ -799,6 +811,56 @@ mod tests {
         assert!(gi.matched("after", false).is_ignore());
         assert!(gi.matched("space ", false).is_ignore());
         assert!(gi.matched("last", false).is_ignore());
+    }
+
+    #[test]
+    fn globs_of_an_empty_matcher() {
+        assert!(Gitignore::empty().globs().is_empty());
+        assert!(GitignoreBuilder::new(ROOT).globs().is_empty());
+        assert!(gi_from_str(ROOT, "# comment\n\n").globs().is_empty());
+    }
+
+    #[test]
+    fn globs_in_the_order_added() {
+        let mut builder = GitignoreBuilder::new(ROOT);
+        builder
+            .add_str(
+                None,
+                "# comment\n\nfoo\n/bar/\n!baz\nout/**\ncr\r\nsp  \n\\!bang\n",
+            )
+            .unwrap();
+        // (original, actual, is_whitelist, is_only_dir)
+        let want = [
+            ("foo", "**/foo", false, false),
+            ("/bar/", "bar", false, true),
+            ("!baz", "**/baz", true, false),
+            ("out/**", "out/**/*", false, false),
+            ("cr", "**/cr", false, false),
+            ("sp", "**/sp", false, false),
+            ("\\!bang", "**/!bang", false, false),
+        ];
+        let describe = |globs: &[super::Glob]| -> Vec<_> {
+            globs
+                .iter()
+                .map(|g| {
+                    (
+                        g.original().to_string(),
+                        g.actual().to_string(),
+                        g.is_whitelist(),
+                        g.is_only_dir(),
+                    )
+                })
+                .collect()
+        };
+        let want: Vec<_> = want
+            .iter()
+            .map(|&(o, a, w, d)| (o.to_string(), a.to_string(), w, d))
+            .collect();
+        assert_eq!(describe(builder.globs()), want);
+
+        let gi = builder.build().unwrap();
+        assert_eq!(gi.globs().len(), gi.len());
+        assert_eq!(describe(gi.globs()), want);
     }
 
     macro_rules! ignored {
