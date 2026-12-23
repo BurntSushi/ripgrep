@@ -488,8 +488,10 @@ impl GlobSet {
 
         let mut len = 0;
         let mut pats = vec![];
-        let mut lits = LiteralStrategy::new();
-        let mut base_lits = LiteralStrategy::new();
+        let mut lits = LiteralStrategy::new(false);
+        let mut lits_casei = LiteralStrategy::new(true);
+        let mut base_lits = LiteralStrategy::new(false);
+        let mut base_lits_casei = LiteralStrategy::new(true);
         let mut exts = ExtensionStrategy::new();
         let mut prefixes = MultiStrategyBuilder::new();
         let mut suffixes = MultiStrategyBuilder::new();
@@ -501,6 +503,11 @@ impl GlobSet {
 
             let p = p.as_ref();
             pats.push(p.clone());
+            let (lits, base_lits) = if p.case_insensitive() {
+                (&mut lits_casei, &mut base_lits_casei)
+            } else {
+                (&mut lits, &mut base_lits)
+            };
             match MatchStrategy::new(p) {
                 MatchStrategy::Literal(lit) => {
                     lits.add(i, lit);
@@ -540,8 +547,8 @@ impl GlobSet {
             "built glob set; {} literals, {} basenames, {} extensions, \
              {} prefixes, {} suffixes, {} required extensions, \
              {} basename regexes, {} regexes",
-            lits.literals.len(),
-            base_lits.literals.len(),
+            lits.literals.len() + lits_casei.literals.len(),
+            base_lits.literals.len() + base_lits_casei.literals.len(),
             exts.0.len(),
             prefixes.literals.len(),
             suffixes.literals.len(),
@@ -554,11 +561,15 @@ impl GlobSet {
         if !exts.0.is_empty() {
             strats.push(GlobSetMatchStrategy::Extension(exts));
         }
-        if !base_lits.literals.is_empty() {
-            strats.push(GlobSetMatchStrategy::BasenameLiteral(base_lits));
+        for s in [base_lits, base_lits_casei] {
+            if !s.literals.is_empty() {
+                strats.push(GlobSetMatchStrategy::BasenameLiteral(s));
+            }
         }
-        if !lits.literals.is_empty() {
-            strats.push(GlobSetMatchStrategy::Literal(lits));
+        for s in [lits, lits_casei] {
+            if !s.literals.is_empty() {
+                strats.push(GlobSetMatchStrategy::Literal(s));
+            }
         }
         if !suffixes.is_empty() {
             strats.push(GlobSetMatchStrategy::Suffix(suffixes.suffix()));
@@ -672,9 +683,18 @@ impl<'a> Candidate<'a> {
         if self.path.len() <= max { &*self.path } else { &self.path[..max] }
     }
 
-    /// Returns the final component, including `..` for regex matching.
-    fn basename_for_regex(&self) -> &[u8] {
-        // Literal basename strategies skip `..`, but a regex can match it.
+    /// Case-sensitive basename literals have historically skipped `..`.
+    /// Case-insensitive ones used a regex, which includes it.
+    fn basename_for_literal(&self, case_insensitive: bool) -> &[u8] {
+        if case_insensitive {
+            self.basename_with_parent()
+        } else {
+            &self.basename
+        }
+    }
+
+    /// Returns the final component, including `..`.
+    fn basename_with_parent(&self) -> &[u8] {
         if self.basename.is_empty() && self.path.ends_with(b"..") {
             b".."
         } else {
@@ -708,8 +728,7 @@ impl GlobSetMatchStrategy {
         match *self {
             Literal(ref s) => s.is_match(candidate.path.as_bytes()),
             BasenameLiteral(ref s) => {
-                !candidate.basename.is_empty()
-                    && s.is_match(candidate.basename.as_bytes())
+                s.is_match(candidate.basename_for_literal(s.case_insensitive))
             }
             Extension(ref s) => s.is_match(candidate),
             Prefix(ref s) => s.is_match(candidate),
@@ -730,9 +749,9 @@ impl GlobSetMatchStrategy {
                 s.matches_into(candidate.path.as_bytes(), matches)
             }
             BasenameLiteral(ref s) => {
-                if !candidate.basename.is_empty() {
-                    s.matches_into(candidate.basename.as_bytes(), matches);
-                }
+                let basename =
+                    candidate.basename_for_literal(s.case_insensitive);
+                s.matches_into(basename, matches);
             }
             Extension(ref s) => s.matches_into(candidate, matches),
             Prefix(ref s) => s.matches_into(candidate, matches),
@@ -746,10 +765,9 @@ impl GlobSetMatchStrategy {
         use self::GlobSetMatchStrategy::*;
         match *self {
             Literal(ref s) => s.matches_all(candidate.path.as_bytes()),
-            BasenameLiteral(ref s) => {
-                !candidate.basename.is_empty()
-                    && s.matches_all(candidate.basename.as_bytes())
-            }
+            BasenameLiteral(ref s) => s.matches_all(
+                candidate.basename_for_literal(s.case_insensitive),
+            ),
             Extension(ref s) => s.matches_all(candidate),
             Prefix(ref s) => s.matches_all(candidate),
             Suffix(ref s) => s.matches_all(candidate),
@@ -762,13 +780,19 @@ impl GlobSetMatchStrategy {
 #[derive(Clone, Debug)]
 struct LiteralStrategy {
     literals: fnv::HashMap<Vec<u8>, Vec<usize>>,
+    // If true, the keys have already been folded to ASCII lowercase.
+    case_insensitive: bool,
     // Literal byte lengths modulo 64, checked before hashing the path.
     lengths: u64,
 }
 
 impl LiteralStrategy {
-    fn new() -> LiteralStrategy {
-        LiteralStrategy { literals: fnv::HashMap::default(), lengths: 0 }
+    fn new(case_insensitive: bool) -> LiteralStrategy {
+        LiteralStrategy {
+            literals: fnv::HashMap::default(),
+            case_insensitive,
+            lengths: 0,
+        }
     }
 
     fn add(&mut self, global_index: usize, lit: String) {
@@ -780,7 +804,7 @@ impl LiteralStrategy {
     }
 
     fn is_match(&self, path: &[u8]) -> bool {
-        self.may_match_length(path.len()) && self.literals.contains_key(path)
+        self.get(path).is_some()
     }
 
     fn matches_all(&self, path: &[u8]) -> bool {
@@ -789,12 +813,35 @@ impl LiteralStrategy {
 
     #[inline(never)]
     fn matches_into(&self, path: &[u8], matches: &mut Vec<usize>) {
-        if !self.may_match_length(path.len()) {
-            return;
-        }
-        if let Some(hits) = self.literals.get(path) {
+        if let Some(hits) = self.get(path) {
             matches.extend(hits);
         }
+    }
+
+    fn get(&self, path: &[u8]) -> Option<&[usize]> {
+        if !self.may_match_length(path.len()) {
+            None
+        } else if self.case_insensitive {
+            self.get_case_insensitive(path)
+        } else {
+            self.literals.get(path).map(Vec::as_slice)
+        }
+    }
+
+    fn get_case_insensitive(&self, path: &[u8]) -> Option<&[usize]> {
+        // Fold most basenames and short paths without a heap allocation.
+        let mut buf = [0; 256];
+        let hits = if let Some(lower) = buf.get_mut(..path.len()) {
+            for (dst, &byte) in lower.iter_mut().zip(path) {
+                *dst = byte.to_ascii_lowercase();
+            }
+            self.literals.get(lower)
+        } else if path.iter().any(u8::is_ascii_uppercase) {
+            self.literals.get(&path.to_ascii_lowercase())
+        } else {
+            self.literals.get(path)
+        };
+        hits.map(Vec::as_slice)
     }
 
     /// Returns whether a length could match, allowing collisions modulo 64.
@@ -1010,7 +1057,7 @@ impl RegexSetStrategy {
     /// Returns the part of the path matched by these regexes.
     fn haystack<'a>(&self, candidate: &'a Candidate<'_>) -> &'a [u8] {
         if self.basename {
-            candidate.basename_for_regex()
+            candidate.basename_with_parent()
         } else {
             &candidate.path
         }
@@ -1242,6 +1289,55 @@ mod tests {
 
         let set = build_glob_set(&["**/a.c"]);
         assert!(set.matches_all("foo/a.c"));
+    }
+
+    #[test]
+    fn mixed_case_literals() {
+        use super::GlobSetMatchStrategy::{BasenameLiteral, Literal};
+
+        let casei = |pat| {
+            GlobBuilder::new(pat).case_insensitive(true).build().unwrap()
+        };
+        let set = GlobSet::new([
+            Glob::new("src/Foo").unwrap(),
+            casei("SRC/FOO"),
+            Glob::new("**/Foo").unwrap(),
+            casei("**/foo"),
+            casei("src/foo"),
+            casei("**/FOO"),
+        ])
+        .unwrap();
+        assert!(set.matches_all("src/Foo"));
+        assert_eq!(set.matches("src/Foo"), vec![0, 1, 2, 3, 4, 5]);
+        assert!(!set.matches_all("SRC/fOO"));
+        assert_eq!(set.matches("SRC/fOO"), vec![1, 3, 4, 5]);
+        assert_eq!(set.matches("tests/Foo"), vec![2, 3, 5]);
+        assert_eq!(set.matches("foo"), vec![3, 5]);
+        assert!(set.is_match("FOO"));
+        assert!(!set.is_match("src/foos"));
+        assert!(
+            set.strats
+                .iter()
+                .all(|s| matches!(s, Literal(_) | BasenameLiteral(_)))
+        );
+    }
+
+    #[test]
+    fn case_insensitive_literal_lengths() {
+        // Exercise both sides of the stack buffer boundary.
+        let lengths = [255, 256, 257];
+        let set = GlobSet::new(lengths.map(|len| {
+            GlobBuilder::new(&"A".repeat(len))
+                .case_insensitive(true)
+                .build()
+                .unwrap()
+        }))
+        .unwrap();
+        for (i, len) in lengths.into_iter().enumerate() {
+            assert_eq!(set.matches("A".repeat(len)), vec![i]);
+            assert_eq!(set.matches("a".repeat(len)), vec![i]);
+            assert!(!set.is_match("B".repeat(len)));
+        }
     }
 
     #[test]
