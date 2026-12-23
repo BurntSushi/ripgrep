@@ -209,7 +209,10 @@ pub(crate) const DEFAULT_TYPES: &[(&[&str], &[&str])] = &[
     (&["ocaml"], &["*.ml", "*.mli", "*.mll", "*.mly"]),
     (&["org"], &["*.org", "*.org_archive"]),
     (&["pants"], &["BUILD"]),
-    (&["pascal"], &["*.pas", "*.dpr", "*.lpr", "*.pp", "*.inc"]),
+    (&["pascal"], &[
+        "*.pas", "*.dpr", "*.lpr", "*.pp", "*.inc",
+        "*.dfm", "*.fmx"
+    ]),
     (&["pdf"], &["*.pdf"]),
     (&["perl"], &["*.perl", "*.pl", "*.PL", "*.plh", "*.plx", "*.pm", "*.t"]),
     (&["php"], &[
