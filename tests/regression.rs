@@ -1908,3 +1908,30 @@ rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
             .stdout()
     );
 });
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3434
+rgtest!(
+    r3434_skip_outer_gitignore_past_git_boundary,
+    |dir: Dir, _: TestCommand| {
+        dir.create_dir("outer/inner/.git");
+        dir.create("outer/.gitignore", "bar\n");
+        dir.create("outer/.ignore", "ignored_by_ignore\n");
+        dir.create("outer/inner/bar", "foo\n");
+        dir.create("outer/inner/ignored_by_ignore", "foo\n");
+
+        let mut cmd = dir.command();
+        cmd.current_dir("outer/inner").args(["--debug", "foo"]);
+        let out = cmd.cmd().output().unwrap();
+        assert!(out.status.success());
+        assert_eq!("bar:foo\n", String::from_utf8_lossy(&out.stdout));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(".ignore"),
+            "expected outer .ignore to be read:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains(".gitignore"),
+            "outer .gitignore should not be opened past inner .git:\n{stderr}"
+        );
+    }
+);
