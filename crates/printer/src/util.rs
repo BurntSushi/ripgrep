@@ -127,6 +127,11 @@ impl<M: Matcher> Replacer<M> {
         }
     }
 
+    pub(crate) fn append_to_replacement(&mut self, bytes: &[u8]) {
+        let space = self.space.as_mut().expect("replacement was produced");
+        space.dst.extend_from_slice(bytes);
+    }
+
     /// Clear space used for performing a replacement.
     ///
     /// Subsequent calls to `replacement` after calling `clear` (but before
@@ -196,10 +201,27 @@ impl<'a> Sunk<'a> {
     ) -> Sunk<'a> {
         let (bytes, matches) =
             replacement.unwrap_or_else(|| (sunk.bytes(), original_matches));
+        Sunk::from_match(
+            bytes,
+            matches,
+            original_matches,
+            sunk.absolute_byte_offset(),
+            sunk.line_number(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn from_match(
+        bytes: &'a [u8],
+        matches: &'a [Match],
+        original_matches: &'a [Match],
+        absolute_byte_offset: u64,
+        line_number: Option<u64>,
+    ) -> Sunk<'a> {
         Sunk {
             bytes,
-            absolute_byte_offset: sunk.absolute_byte_offset(),
-            line_number: sunk.line_number(),
+            absolute_byte_offset,
+            line_number,
             context_kind: None,
             matches,
             original_matches,

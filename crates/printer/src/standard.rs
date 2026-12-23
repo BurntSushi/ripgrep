@@ -11,7 +11,8 @@ use {
     bstr::ByteSlice,
     grep_matcher::{Match, Matcher},
     grep_searcher::{
-        LineStep, Searcher, Sink, SinkContext, SinkFinish, SinkMatch,
+        LineStep, Searcher, Sink, SinkContext, SinkContextKind, SinkFinish,
+        SinkMatch,
     },
     termcolor::{ColorSpec, NoColor, WriteColor},
 };
@@ -532,6 +533,7 @@ impl<W: WriteColor> Standard<W> {
             matcher,
             standard: self,
             replacer: Replacer::new(),
+            pending_match: None,
             interpolator,
             path: None,
             start_time: Instant::now(),
@@ -569,6 +571,7 @@ impl<W: WriteColor> Standard<W> {
             matcher,
             standard: self,
             replacer: Replacer::new(),
+            pending_match: None,
             interpolator,
             path: Some(ppath),
             start_time: Instant::now(),
@@ -649,6 +652,7 @@ pub struct StandardSink<'p, 's, M: Matcher, W> {
     matcher: M,
     standard: &'s mut Standard<W>,
     replacer: Replacer<M>,
+    pending_match: Option<PendingMatch>,
     interpolator: hyperlink::Interpolator,
     path: Option<PrinterPath<'p>>,
     start_time: Instant,
@@ -656,6 +660,13 @@ pub struct StandardSink<'p, 's, M: Matcher, W> {
     binary_byte_offset: Option<u64>,
     stats: Option<Stats>,
     needs_match_granularity: bool,
+}
+
+#[derive(Debug)]
+struct PendingMatch {
+    start: u64,
+    end: u64,
+    line_number: Option<u64>,
 }
 
 impl<'p, 's, M: Matcher, W: WriteColor> StandardSink<'p, 's, M, W> {
@@ -767,6 +778,34 @@ impl<'p, 's, M: Matcher, W: WriteColor> StandardSink<'p, 's, M, W> {
         }
         Ok(())
     }
+
+    /// Write a pending replacement and report whether it consumed `context`.
+    fn flush_match(
+        &mut self,
+        searcher: &Searcher,
+        context: Option<&SinkContext<'_>>,
+    ) -> io::Result<bool> {
+        let Some(pending) = self.pending_match.take() else {
+            return Ok(false);
+        };
+        let context = context.filter(|ctx| {
+            *ctx.kind() == SinkContextKind::Other
+                && ctx.absolute_byte_offset() == pending.end
+        });
+        let tail = context.map_or(&[][..], SinkContext::bytes);
+        self.replacer.append_to_replacement(tail);
+        let (bytes, matches) =
+            self.replacer.replacement().expect("replacement was produced");
+        let sunk = Sunk::from_match(
+            bytes,
+            matches,
+            &self.standard.matches,
+            pending.start,
+            pending.line_number,
+        );
+        StandardImpl { sunk, ..StandardImpl::new(searcher, self) }.sink()?;
+        Ok(context.is_some())
+    }
 }
 
 impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
@@ -777,6 +816,7 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
         searcher: &Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, io::Error> {
+        self.flush_match(searcher, None)?;
         self.match_count += 1;
 
         self.record_matches(
@@ -795,7 +835,29 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
                 return Ok(false);
             }
         }
-        StandardImpl::from_match(searcher, self, mat).sink()?;
+        let config = &self.standard.config;
+        let line_term = searcher.line_terminator();
+        if searcher.passthru()
+            && !searcher.invert_match()
+            && !config.only_matching
+            && !config.per_match
+            && self.replacer.replacement().is_some_and(|(bytes, _)| {
+                !bytes.is_empty() && !line_term.is_suffix(bytes)
+            })
+            && searcher.multi_line_with_matcher(&self.matcher)
+            && line_term.is_suffix(mat.bytes())
+        {
+            // The replacement removed the final line terminator. Wait for
+            // the next passthru line so we can format the joined line once.
+            let start = mat.absolute_byte_offset();
+            self.pending_match = Some(PendingMatch {
+                start,
+                end: start + mat.bytes().len() as u64,
+                line_number: mat.line_number(),
+            });
+        } else {
+            StandardImpl::from_match(searcher, self, mat).sink()?;
+        }
         Ok(true)
     }
 
@@ -804,6 +866,14 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
         searcher: &Searcher,
         ctx: &SinkContext<'_>,
     ) -> Result<bool, io::Error> {
+        if searcher.binary_detection().convert_byte().is_some()
+            && self.binary_byte_offset.is_some()
+        {
+            return Ok(false);
+        }
+        if self.flush_match(searcher, Some(ctx))? {
+            return Ok(true);
+        }
         self.standard.matches.clear();
         self.replacer.clear();
 
@@ -811,12 +881,6 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
             self.record_matches(searcher, ctx.bytes(), 0..ctx.bytes().len())?;
             self.replace(searcher, ctx.bytes(), 0..ctx.bytes().len())?;
         }
-        if searcher.binary_detection().convert_byte().is_some() {
-            if self.binary_byte_offset.is_some() {
-                return Ok(false);
-            }
-        }
-
         StandardImpl::from_context(searcher, self, ctx).sink()?;
         Ok(true)
     }
@@ -825,6 +889,7 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
         &mut self,
         searcher: &Searcher,
     ) -> Result<bool, io::Error> {
+        self.flush_match(searcher, None)?;
         StandardImpl::new(searcher, self).write_context_separator()?;
         Ok(true)
     }
@@ -852,6 +917,7 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
         self.start_time = Instant::now();
         self.match_count = 0;
         self.binary_byte_offset = None;
+        self.pending_match = None;
         Ok(true)
     }
 
@@ -860,6 +926,7 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
         searcher: &Searcher,
         finish: &SinkFinish,
     ) -> Result<(), io::Error> {
+        self.flush_match(searcher, None)?;
         if let Some(offset) = self.binary_byte_offset {
             StandardImpl::new(searcher, self).write_binary_message(offset)?;
         }
