@@ -1098,6 +1098,18 @@ impl<'a> Parser<'a> {
                     }
                 }
                 c => {
+                    let c = if c == '\\' && self.opts.backslash_escape {
+                        match self.bump() {
+                            None => {
+                                return Err(
+                                    self.error(ErrorKind::DanglingEscape)
+                                );
+                            }
+                            Some(escaped) => escaped,
+                        }
+                    } else {
+                        c
+                    };
                     if in_range {
                         // invariant: in_range is only set when there is
                         // already at least one character seen.
@@ -1680,6 +1692,51 @@ mod tests {
     matches!(matchbackslash7, "\\a", "a");
     #[cfg(not(unix))]
     matches!(matchbackslash8, "\\a", "/a");
+    matches!(matchclass_bs_dash1, r"[a\-z].txt", "a.txt", BSESC);
+    matches!(matchclass_bs_dash2, r"[a\-z].txt", "-.txt", BSESC);
+    matches!(matchclass_bs_dash3, r"[a\-z].txt", "z.txt", BSESC);
+    nmatches!(matchclass_bs_dash4, r"[a\-z].txt", "m.txt", BSESC);
+    nmatches!(matchclass_bs_dash5, r"[a\-z].txt", "_.txt", BSESC);
+    nmatches!(matchclass_bs_dash6, r"[a\-z].txt", r"\.txt", BSESC);
+    matches!(matchclass_bs_close1, r"[\]].txt", "].txt", BSESC);
+    nmatches!(matchclass_bs_close2, r"[\]].txt", r"\].txt", BSESC);
+    #[cfg(unix)]
+    matches!(matchclass_bs_slash1, r"[\\].txt", r"\.txt", BSESC);
+    nmatches!(matchclass_bs_slash2, r"[\\].txt", "a.txt", BSESC);
+    matches!(matchclass_bs_range_start1, r"[\a-c].txt", "b.txt", BSESC);
+    matches!(matchclass_bs_range_start2, r"[\-z].txt", "-.txt", BSESC);
+    nmatches!(matchclass_bs_range_start3, r"[\-z].txt", "m.txt", BSESC);
+    matches!(matchclass_bs_range_end1, r"[a-\z].txt", "m.txt", BSESC);
+    #[cfg(unix)]
+    matches!(matchclass_bs_range_end2, r"[Z-\]].txt", r"\.txt", BSESC);
+    matches!(matchclass_bs_range_end3, r"[Z-\]].txt", "].txt", BSESC);
+    matches!(matchclass_bs_neg1, r"[\!a].txt", "!.txt", BSESC);
+    nmatches!(matchclass_bs_neg2, r"[\!a].txt", "b.txt", BSESC);
+    matches!(matchclass_bs_neg3, r"[\^a].txt", "^.txt", BSESC);
+    nmatches!(matchclass_bs_neg4, r"[\^a].txt", "b.txt", BSESC);
+    nmatches!(matchclass_bs_negated_close1, r"[!\]a].txt", "].txt", BSESC);
+    matches!(matchclass_bs_negated_close2, r"[!\]a].txt", "b.txt", BSESC);
+    #[cfg(unix)]
+    matches!(matchclass_bs_disabled1, r"[\]].txt", r"\].txt", NOBSESC);
+    matches!(matchclass_bs_disabled2, r"[a\-z].txt", "m.txt", NOBSESC);
+    #[cfg(unix)]
+    matches!(matchclass_bs_disabled3, r"[a\-z].txt", r"\.txt", NOBSESC);
+
+    #[test]
+    fn class_backslash_errors() {
+        for pat in [r"[a\", r"[a-\"] {
+            let err = GlobBuilder::new(pat)
+                .backslash_escape(true)
+                .build()
+                .unwrap_err();
+            assert_eq!(&ErrorKind::DanglingEscape, err.kind(), "{pat}");
+        }
+        let err = GlobBuilder::new(r"[a\]")
+            .backslash_escape(true)
+            .build()
+            .unwrap_err();
+        assert_eq!(&ErrorKind::UnclosedClass, err.kind());
+    }
 
     nmatches!(matchnot1, "a*b*c", "abcd");
     nmatches!(matchnot2, "abc*abc*abc", "abcabcabcabcabcabcabca");
