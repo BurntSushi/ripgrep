@@ -1891,6 +1891,31 @@ rgtest!(r3503, |dir: Dir, mut cmd: TestCommand| {
     );
 });
 
+// See: https://github.com/BurntSushi/ripgrep/issues/2092
+rgtest!(r2092_truncated_gzip_count, |dir: Dir, mut cmd: TestCommand| {
+    if !cmd_exists("gzip") {
+        return;
+    }
+    let data = include_bytes!("./data/sherlock.gz");
+    let truncated = &data[..data.len() - 1];
+    dir.create_bytes("sherlock.gz", truncated);
+
+    cmd.args(["-z", "-c", "Sherlock", "sherlock.gz"]);
+    let output = cmd.raw_output();
+    assert_eq!(Some(2), output.status.code());
+    assert!(!output.stderr.is_empty());
+    eqnice!("2\n", String::from_utf8_lossy(&output.stdout));
+
+    dir.create_bytes("sherlock2.gz", truncated);
+    let mut cmd = dir.command();
+    cmd.args(["-z", "-c", "Sherlock", "sherlock.gz", "sherlock2.gz"]);
+    let output = cmd.raw_output();
+    assert_eq!(Some(2), output.status.code());
+    assert!(!output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    eqnice!("sherlock.gz:2\nsherlock2.gz:2\n", sort_lines(&stdout));
+});
+
 // See: https://github.com/BurntSushi/ripgrep/issues/3593
 rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
     dir.create("h.log", "a\nb\nfoo\nc\nfoo\nd\n");
