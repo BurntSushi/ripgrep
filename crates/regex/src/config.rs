@@ -178,6 +178,57 @@ impl ConfiguredHIR {
             );
             let hir = Hir::alternation(alts);
             hir
+        } else if config.case_smart
+            && !config.case_insensitive
+            && patterns.len() > 1
+        {
+            let mut parser = ast::parse::ParserBuilder::new()
+                .nest_limit(config.nest_limit)
+                .octal(config.octal)
+                .ignore_whitespace(config.ignore_whitespace)
+                .build();
+            let mut alts = Vec::with_capacity(patterns.len());
+            for p in patterns.iter() {
+                let p = p.as_ref();
+                let escaped;
+                let inner = if config.fixed_strings {
+                    escaped = regex_syntax::escape(p);
+                    escaped.as_str()
+                } else {
+                    p
+                };
+                let wrapped = format!("(?:{inner})");
+                let ci = if config.fixed_strings && !config.ignore_whitespace {
+                    !p.is_empty() && !p.chars().any(char::is_uppercase)
+                } else {
+                    let ast =
+                        parser.parse(&wrapped).map_err(Error::generic)?;
+                    let analysis = AstAnalysis::from_ast(&ast);
+                    config.is_case_insensitive(&analysis)
+                };
+                alts.push(if ci { format!("(?i:{inner})") } else { wrapped });
+            }
+            let pattern = alts.join("|");
+            let ast = parser.parse(&pattern).map_err(Error::generic)?;
+            let mut hir = hir::translate::TranslatorBuilder::new()
+                .utf8(false)
+                .case_insensitive(false)
+                .multi_line(config.multi_line)
+                .dot_matches_new_line(config.dot_matches_new_line)
+                .crlf(config.crlf)
+                .swap_greed(config.swap_greed)
+                .unicode(config.unicode)
+                .build()
+                .translate(&pattern, &ast)
+                .map_err(Error::generic)?;
+            if let Some(byte) = config.ban {
+                ban::check(&hir, byte)?;
+            }
+            hir = match config.line_terminator {
+                None => hir,
+                Some(line_term) => strip_from_match(hir, line_term)?,
+            };
+            hir
         } else {
             let mut alts = vec![];
             for p in patterns.iter() {

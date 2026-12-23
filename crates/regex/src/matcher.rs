@@ -655,6 +655,63 @@ mod tests {
         assert!(!matcher.is_match(b"ABC").unwrap());
     }
 
+    // Test that smart case evaluates multiple patterns independently.
+    #[test]
+    fn case_smart_many() {
+        let matcher = RegexMatcherBuilder::new()
+            .case_smart(true)
+            .build_many(&["Abc", "bcd"])
+            .unwrap();
+        assert!(matcher.is_match(b"Abc").unwrap());
+        assert!(!matcher.is_match(b"abc").unwrap());
+        assert!(matcher.is_match(b"BCD").unwrap());
+
+        let matcher = RegexMatcherBuilder::new()
+            .case_smart(true)
+            .build_many(&["bcd", "Abc"])
+            .unwrap();
+        assert!(matcher.is_match(b"Abc").unwrap());
+        assert!(!matcher.is_match(b"abc").unwrap());
+        assert!(matcher.is_match(b"BCD").unwrap());
+
+        let matcher = RegexMatcherBuilder::new()
+            .case_smart(true)
+            .fixed_strings(true)
+            .build_many(&["Abc", "bcd"])
+            .unwrap();
+        assert!(matcher.is_match(b"Abc").unwrap());
+        assert!(!matcher.is_match(b"abc").unwrap());
+        assert!(matcher.is_match(b"BCD").unwrap());
+
+        // A pattern with no literals remains case sensitive while a lowercase
+        // literal pattern is case insensitive.
+        let matcher = RegexMatcherBuilder::new()
+            .case_smart(true)
+            .build_many(&[r"\p{Ll}", "bcd"])
+            .unwrap();
+        assert!(matcher.is_match(b"a").unwrap());
+        assert!(!matcher.is_match(b"A").unwrap());
+        assert!(matcher.is_match(b"BCD").unwrap());
+
+        // Explicit case_insensitive overrides smart case for all patterns.
+        let matcher = RegexMatcherBuilder::new()
+            .case_insensitive(true)
+            .case_smart(true)
+            .build_many(&["Abc", "bcd"])
+            .unwrap();
+        assert!(matcher.is_match(b"abc").unwrap());
+        assert!(matcher.is_match(b"BCD").unwrap());
+
+        let matcher = RegexMatcherBuilder::new()
+            .case_smart(true)
+            .word(true)
+            .build_many(&["Abc", "bcd"])
+            .unwrap();
+        assert!(matcher.is_match(b" Abc ").unwrap());
+        assert!(!matcher.is_match(b" abc ").unwrap());
+        assert!(matcher.is_match(b" BCD ").unwrap());
+    }
+
     // Test that finding candidate lines works as expected.
     // FIXME: Re-enable this test once inner literal extraction works.
     #[test]
