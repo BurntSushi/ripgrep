@@ -1140,7 +1140,7 @@ fn resolve_git_commondir(
     if !dot_git_line.starts_with("gitdir: ") {
         return Err(None);
     }
-    let real_git_dir = PathBuf::from(&dot_git_line["gitdir: ".len()..]);
+    let real_git_dir = dir.join(&dot_git_line["gitdir: ".len()..]);
     let git_commondir_file = || real_git_dir.join("commondir");
     let file = match File::open(git_commondir_file()) {
         Ok(file) => io::BufReader::new(file),
