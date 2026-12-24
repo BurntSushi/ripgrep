@@ -2101,9 +2101,22 @@ fn check_symlink_loop(
     // The base matcher is excluded: it is not a directory in the traversal
     // and its path may be empty.
     for ig in ig_parent.parents().take_while(|ig| !ig.is_root()) {
-        let h = Handle::from_path(ig.path()).map_err(|err| {
-            Error::from(err).with_path(child_path).with_depth(child_depth)
-        })?;
+        // If an ancestor can't be opened, then skip it rather than failing
+        // the traversal. This happens when an ancestor is traversable but
+        // not readable (for example, a sandboxed home directory), in which
+        // case acquiring a handle to it reports a permission error even
+        // though we can still walk beneath it.
+        let h = match Handle::from_path(ig.path()) {
+            Ok(h) => h,
+            Err(err) => {
+                log::debug!(
+                    "skipping symlink loop check for {}: {}",
+                    ig.path().display(),
+                    err,
+                );
+                continue;
+            }
+        };
         if hchild == h {
             return Err(Error::Loop {
                 ancestor: ig.path().to_path_buf(),
@@ -2990,6 +3003,47 @@ mod tests {
         builder.follow_links(true);
         assert_eq!(1, walk_error_count(&builder), "single threaded");
         assert_eq!(1, walk_error_count_parallel(&builder), "parallel");
+    }
+
+    // See: https://github.com/BurntSushi/ripgrep/issues/3655
+    //
+    // Loop detection must not fail when an ancestor above the root is
+    // traversable but not readable. This only covers the parallel walker:
+    // the single threaded walker defers symlink loop detection to walkdir,
+    // which reports an error for such ancestors.
+    #[cfg(unix)] // because symlinks on windows are weird
+    #[test]
+    fn follow_links_parallel_unreadable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tmpdir();
+        let outer = td.path().join("outer");
+        let project = outer.join("project");
+        mkdirp(project.join("real"));
+        wfile(project.join("real").join("file.txt"), "needle");
+        symlink(project.join("real"), project.join("link"));
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o311))
+            .unwrap();
+
+        // If the permission restriction doesn't take effect (e.g., we are
+        // running as root), then there is nothing to test.
+        let restricted = fs::read_dir(&outer).is_err();
+
+        let mut builder = WalkBuilder::new(&project);
+        builder.follow_links(true);
+        let errs = walk_error_count_parallel(&builder);
+        let paths = walk_collect_parallel(&project, &builder);
+
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        if !restricted {
+            return;
+        }
+        assert_eq!(0, errs, "parallel errors");
+        let expected =
+            mkpaths(&["link", "link/file.txt", "real", "real/file.txt"]);
+        assert_eq!(expected, paths);
     }
 
     #[cfg(unix)] // because symlinks on windows are weird
