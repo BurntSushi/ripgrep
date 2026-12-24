@@ -1075,6 +1075,7 @@ rgtest!(r1412_look_behind_no_replacement, |dir: Dir, mut cmd: TestCommand| {
 });
 
 // See: https://github.com/BurntSushi/ripgrep/pull/1446
+// See: https://github.com/BurntSushi/ripgrep/issues/3679
 rgtest!(
     r1446_respect_excludes_in_worktree,
     |dir: Dir, mut cmd: TestCommand| {
@@ -1083,13 +1084,25 @@ rgtest!(
         dir.create_dir("repo/.git/worktrees/repotree");
         dir.create("repo/.git/worktrees/repotree/commondir", "../..");
 
-        dir.create_dir("repotree");
-        dir.create("repotree/.git", "gitdir: repo/.git/worktrees/repotree");
+        dir.create_dir("repotree/sub");
+        dir.create("repotree/.git", "gitdir: ../repo/.git/worktrees/repotree");
         dir.create("repotree/ignored", "");
         dir.create("repotree/not-ignored", "");
+        dir.create("repotree/sub/ignored", "");
+        dir.create("repotree/sub/not-ignored", "");
 
-        cmd.arg("--sort").arg("path").arg("--files").arg("repotree");
-        eqnice!("repotree/not-ignored\n", cmd.stdout());
+        let args = &["--files", "--sort", "path"];
+        cmd.args(args).arg("repotree");
+        eqnice!(
+            "repotree/not-ignored\nrepotree/sub/not-ignored\n",
+            cmd.stdout()
+        );
+
+        let mut cmd = dir.command();
+        cmd.args(args).current_dir("repotree");
+        eqnice!("not-ignored\nsub/not-ignored\n", cmd.stdout());
+        cmd.current_dir("repotree/sub");
+        eqnice!("not-ignored\n", cmd.stdout());
     }
 );
 
