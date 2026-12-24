@@ -438,6 +438,42 @@ rgtest!(r451_only_matching, |dir: Dir, mut cmd: TestCommand| {
     eqnice!(expected, cmd.stdout());
 });
 
+// See: https://github.com/BurntSushi/ripgrep/issues/478
+rgtest!(r478, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("patterns1", "foo\n");
+    // The first line repeats a pattern from the other file. Since duplicate
+    // patterns are dropped, this checks that the line number reported is
+    // still the one from the file.
+    dir.create("patterns2", "foo\nbar(wat\nquux\n");
+    dir.create("haystack", "foo\n");
+
+    cmd.args(&["-f", "patterns1", "-f", "patterns2", "haystack"]);
+    cmd.assert_err();
+
+    let output = cmd.raw_output();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("rg: patterns2:2: "), "{stderr}");
+    // Only the invalid pattern should be shown, and not all of them.
+    assert!(!stderr.contains("quux"), "{stderr}");
+});
+
+// See: https://github.com/BurntSushi/ripgrep/issues/478
+//
+// The first two patterns are valid, but they can't be used together because
+// they share a capture group name. This checks that the invalid pattern after
+// them is still the one that gets reported.
+rgtest!(r478_valid_but_not_together, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("patterns", "(?P<n>a)\n(?P<n>b)\n[\nfoo\n");
+    dir.create("haystack", "foo\n");
+
+    cmd.args(&["-f", "patterns", "haystack"]);
+    cmd.assert_err();
+
+    let output = cmd.raw_output();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("rg: patterns:3: "), "{stderr}");
+});
+
 // See: https://github.com/BurntSushi/ripgrep/issues/483
 rgtest!(r483_matching_no_stdout, |dir: Dir, mut cmd: TestCommand| {
     dir.create("file.py", "");

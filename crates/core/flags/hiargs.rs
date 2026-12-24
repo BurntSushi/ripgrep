@@ -5,6 +5,7 @@ Provides the definition of high level arguments from CLI flags.
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::Context;
@@ -461,7 +462,16 @@ impl HiArgs {
             if self.crlf {
                 builder.crlf(true);
             }
-            let m = builder.build_many(&self.patterns.patterns)?;
+            let m = match builder.build_many(&self.patterns.patterns) {
+                Ok(m) => m,
+                Err(err) => {
+                    anyhow::bail!(
+                        self.patterns.locate_error(err.to_string(), |pats| {
+                            builder.build_many(pats).map(|_| ())
+                        })
+                    )
+                }
+            };
             Ok(PatternMatcher::PCRE2(m))
         }
         #[cfg(not(feature = "pcre2"))]
@@ -525,7 +535,11 @@ impl HiArgs {
         let m = match builder.build_many(&self.patterns.patterns) {
             Ok(m) => m,
             Err(err) => {
-                anyhow::bail!(suggest_text(suggest_multiline(err.to_string())))
+                let msg =
+                    self.patterns.locate_error(err.to_string(), |pats| {
+                        builder.build_many(pats).map(|_| ())
+                    });
+                anyhow::bail!(suggest_text(suggest_multiline(msg)))
             }
         };
         Ok(PatternMatcher::RustRegex(m))
@@ -988,7 +1002,24 @@ impl State {
 #[derive(Debug)]
 struct Patterns {
     /// The actual patterns to match.
-    patterns: Vec<String>,
+    patterns: Vec<Pattern>,
+}
+
+/// A single pattern to search for.
+#[derive(Debug)]
+struct Pattern {
+    /// The pattern itself.
+    text: String,
+    /// Where this pattern was read from when it was given via -f/--file: the
+    /// file path (or `<stdin>`) and the line number. This is `None` for
+    /// patterns given directly on the command line.
+    source: Option<(Arc<str>, usize)>,
+}
+
+impl AsRef<str> for Pattern {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
 }
 
 impl Patterns {
@@ -1032,6 +1063,7 @@ impl Patterns {
             let Ok(pat) = ospat.into_string() else {
                 anyhow::bail!("pattern given is not valid UTF-8")
             };
+            let pat = Pattern { text: pat, source: None };
             return Ok(Patterns { patterns: vec![pat] });
         }
         // Otherwise, we need to slurp up our patterns from -e/--regexp and
@@ -1046,35 +1078,88 @@ impl Patterns {
         // big impact on real world data.
         let mut seen = HashSet::new();
         let mut patterns = Vec::with_capacity(low.patterns.len());
-        let mut add = |pat: String| {
-            if !seen.contains(&pat) {
-                seen.insert(pat.clone());
+        let mut add = |pat: Pattern| {
+            if !seen.contains(&pat.text) {
+                seen.insert(pat.text.clone());
                 patterns.push(pat);
             }
         };
         for source in low.patterns.drain(..) {
             match source {
-                PatternSource::Regexp(pat) => add(pat),
+                PatternSource::Regexp(text) => {
+                    add(Pattern { text, source: None })
+                }
                 PatternSource::File(path) => {
-                    if path == Path::new("-") {
+                    let (name, pats) = if path == Path::new("-") {
                         anyhow::ensure!(
                             !state.stdin_consumed,
                             "error reading -f/--file from stdin: stdin \
                              has already been consumed"
                         );
-                        for pat in grep::cli::patterns_from_stdin()? {
-                            add(pat);
-                        }
+                        let pats = grep::cli::patterns_from_stdin()?;
                         state.stdin_consumed = true;
+                        ("<stdin>".to_string(), pats)
                     } else {
-                        for pat in grep::cli::patterns_from_path(&path)? {
-                            add(pat);
-                        }
+                        let pats = grep::cli::patterns_from_path(&path)?;
+                        (path.display().to_string(), pats)
+                    };
+                    let name: Arc<str> = Arc::from(name);
+                    // There is exactly one pattern per line, so the line
+                    // number of a pattern is its position plus one.
+                    for (i, text) in pats.into_iter().enumerate() {
+                        let source = Some((Arc::clone(&name), i + 1));
+                        add(Pattern { text, source });
                     }
                 }
             }
         }
         Ok(Patterns { patterns })
+    }
+
+    /// Returns an error message for a failure to build a matcher from these
+    /// patterns.
+    ///
+    /// The error from the regex engine refers to all of the patterns at once
+    /// and doesn't say which one is invalid. So this looks for the first
+    /// pattern that can't be built by itself, where `build` is used to try
+    /// building a subset of the patterns. If one is found and it was read via
+    /// -f/--file, then its error is returned, prefixed with the file path and
+    /// line number it was read from. In all other cases, the message given is
+    /// returned unchanged.
+    ///
+    /// Since every pattern is judged by itself, a pattern that only works
+    /// next to another one is considered invalid. For example, with PCRE2, a
+    /// pattern can refer to a capture group that is in another pattern.
+    fn locate_error<E: std::fmt::Display>(
+        &self,
+        msg: String,
+        mut build: impl FnMut(&[Pattern]) -> Result<(), E>,
+    ) -> String {
+        let pats = &*self.patterns;
+        // Only patterns read from a file have a source to report.
+        if pats.iter().all(|pat| pat.source.is_none()) {
+            return msg;
+        }
+        // Trying the patterns one at a time is slow when there are many of
+        // them, so this splits them into halves instead. A half that builds
+        // is skipped entirely, and a half with an invalid pattern in it
+        // usually fails quickly. The halves that do build add up to about as
+        // much work as building all of the patterns once.
+        let mut stack = vec![(0, pats.len())];
+        while let Some((start, end)) = stack.pop() {
+            let Err(err) = build(&pats[start..end]) else { continue };
+            if end - start > 1 {
+                let mid = start + (end - start) / 2;
+                // The left half goes on last so that it is tried first.
+                stack.extend([(mid, end), (start, mid)]);
+                continue;
+            }
+            if let Some((ref name, line)) = pats[start].source {
+                return format!("{name}:{line}: {err}");
+            }
+            break;
+        }
+        msg
     }
 }
 
