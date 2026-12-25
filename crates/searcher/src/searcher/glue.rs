@@ -1612,6 +1612,25 @@ and exhibited clearly, with a label attached.\
         assert_eq!(got, "1:0:a\n2-2-NEEDLE\n\nbyte count:9\n");
     }
 
+    // See: https://github.com/BurntSushi/ripgrep/issues/3593
+    #[test]
+    fn regression_3593_invert_max_count_before_and_after_context() {
+        let haystack = b"foo\nx\nx\nfoo\nfoo\n";
+        let mut matcher = RegexMatcher::new("foo");
+        matcher.set_line_term(Some(grep_matcher::LineTerminator::byte(b'\n')));
+        let mut sink = KitchenSink::new();
+        let mut searcher = SearcherBuilder::new()
+            .line_number(true)
+            .invert_match(true)
+            .max_matches(Some(1))
+            .before_context(1)
+            .after_context(1)
+            .build();
+        searcher.search_slice(&matcher, haystack, &mut sink).unwrap();
+        let got = String::from_utf8(sink.as_bytes().to_vec()).unwrap();
+        assert_eq!(got, "1-0-foo\n2:4:x\n3:6:x\n\nbyte count:8\n");
+    }
+
     // See: https://github.com/BurntSushi/ripgrep/issues/2260
     #[test]
     fn regression_2260() {
