@@ -1908,3 +1908,43 @@ rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
             .stdout()
     );
 });
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3593
+rgtest!(r3593_before_and_after_context, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("test", "foo\nx\nx\nfoo\nfoo\n");
+    eqnice!(
+        "foo\nx\nx\n",
+        cmd.args(&["-v", "-m1", "-C1", "foo", "test"]).stdout()
+    );
+});
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3593
+rgtest!(r3593_after_context_pipe, |_: Dir, mut cmd: TestCommand| {
+    eqnice!(
+        "x\nx\nfoo\nfoo\n",
+        cmd.args(&["-v", "-m1", "-A3", "foo"]).pipe(b"foo\nx\nx\nfoo\nfoo\n")
+    );
+});
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3593
+rgtest!(r3593_before_context, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("test", "foo\nx\nfoo\nfoo\n");
+    eqnice!(
+        "1-foo\n2:x\n",
+        cmd.args(&["-n", "-v", "-m1", "-B1", "foo", "test"]).stdout()
+    );
+});
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3593
+rgtest!(r3593_stop_on_nonmatch, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("test", "foo\nx\nx\nfoo\nfoo\n");
+    cmd.args(&["-v", "-m1", "-A1", "--stop-on-nonmatch", "foo", "test"]);
+    eqnice!("x\nx\n", cmd.stdout());
+});
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3593
+rgtest!(r3593_bytes_searched, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("haystack", "foo1\nfoo2\nfoo3\nfoo4\nfoo5\n");
+    let got = cmd.args(&["--stats", "-v", "-m2", "-A1", "foo3", "."]).stdout();
+    assert!(got.contains("15 bytes searched\n"));
+});
