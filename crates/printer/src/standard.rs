@@ -1315,6 +1315,13 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
             line = line.with_end(end);
             self.write_colored_matches(bytes, line, matches, match_index)?;
 
+            // A line can exceed the byte limit but fit in the preview.
+            let mut content = original;
+            self.trim_line_terminator(bytes, &mut content);
+            if line.end() >= content.end() {
+                return self.write_line_term();
+            }
+
             if matches.is_empty() {
                 self.write(b" [... omitted end of long line]")?;
             } else {
