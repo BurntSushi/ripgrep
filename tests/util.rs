@@ -336,13 +336,13 @@ impl TestCommand {
         output
     }
 
-    /// Runs the command and asserts that it resulted in an error exit code.
+    /// Asserts that rg exited with 1 (no match) or 2 (error).
     pub fn assert_err(&mut self) {
         let o = self.raw_output();
-        if o.status.success() {
+        if !matches!(o.status.code(), Some(1 | 2)) {
             panic!(
                 "\n\n===== {:?} =====\n\
-                 command succeeded but expected failure!\
+                 expected exit code 1 or 2\
                  \n\ncwd: {}\
                  \n\ndir list: {:?}\
                  \n\nstatus: {}\
@@ -380,13 +380,13 @@ impl TestCommand {
         );
     }
 
-    /// Runs the command and asserts that something was printed to stderr.
+    /// Asserts that rg exited with 1 or 2 and printed something to stderr.
     pub fn assert_non_empty_stderr(&mut self) {
         let o = self.cmd.output().unwrap();
-        if o.status.success() || o.stderr.is_empty() {
+        if !matches!(o.status.code(), Some(1 | 2)) || o.stderr.is_empty() {
             panic!(
                 "\n\n===== {:?} =====\n\
-                 command succeeded but expected failure!\
+                 expected exit code 1 or 2 and non-empty stderr\
                  \n\ncwd: {}\
                  \n\ndir list: {:?}\
                  \n\nstatus: {}\
