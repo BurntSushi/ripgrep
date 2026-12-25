@@ -449,7 +449,7 @@ rgtest!(r483_matching_no_stdout, |dir: Dir, mut cmd: TestCommand| {
 rgtest!(r483_non_matching_exit_code, |dir: Dir, mut cmd: TestCommand| {
     dir.create("file.rs", "");
     cmd.arg("--quiet").arg("--files").arg("--glob").arg("*.py");
-    cmd.assert_err();
+    cmd.assert_exit_code(1);
 });
 
 // See: https://github.com/BurntSushi/ripgrep/issues/493
