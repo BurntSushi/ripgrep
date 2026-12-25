@@ -850,6 +850,32 @@ sherlock:and xxx clearly, with a label attached.
     eqnice!(expected, cmd.stdout());
 });
 
+rgtest!(max_columns_preview_multibyte, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("haystack", "éééé\r\nééééx\r\néééé");
+    cmd.args(&["--crlf", "-M4", "--max-columns-preview", ".", "haystack"]);
+
+    let expected = "éééé\r\néééé [... omitted end of long line]\r\néééé\r\n";
+    eqnice!(expected, cmd.stdout());
+});
+
+rgtest!(
+    max_columns_preview_multibyte_replacement,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create("haystack", "éééé\nééééx\néééé");
+        cmd.args(&[
+            "-M4",
+            "--max-columns-preview",
+            "--replace",
+            "$0",
+            ".",
+            "haystack",
+        ]);
+
+        let expected = "éééé\néééé [... 1 more match]\néééé\n";
+        eqnice!(expected, cmd.stdout());
+    }
+);
+
 // See: https://github.com/BurntSushi/ripgrep/issues/1138
 rgtest!(f1138_no_ignore_dot, |dir: Dir, mut cmd: TestCommand| {
     dir.create_dir(".git");
