@@ -7900,6 +7900,9 @@ impl Flag for WordRegexp {
     fn name_long(&self) -> &'static str {
         "word-regexp"
     }
+    fn aliases(&self) -> &'static [&'static str] {
+        &["word"]
+    }
     fn doc_category(&self) -> Category {
         Category::Search
     }
@@ -7934,6 +7937,9 @@ fn test_word_regexp() {
     assert_eq!(None, args.boundary);
 
     let args = parse_low_raw(["--word-regexp"]).unwrap();
+    assert_eq!(Some(BoundaryMode::Word), args.boundary);
+
+    let args = parse_low_raw(["--word"]).unwrap();
     assert_eq!(Some(BoundaryMode::Word), args.boundary);
 
     let args = parse_low_raw(["-w"]).unwrap();
