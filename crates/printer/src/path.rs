@@ -176,6 +176,9 @@ impl<W: WriteColor> PathPrinter<W> {
         &mut self,
         path: &PrinterPath,
     ) -> io::Result<hyperlink::InterpolatorStatus> {
+        if self.config.hyperlink.format().is_empty() {
+            return Ok(hyperlink::InterpolatorStatus::inactive());
+        }
         let Some(hyperpath) = path.as_hyperlink() else {
             return Ok(hyperlink::InterpolatorStatus::inactive());
         };
