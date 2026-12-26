@@ -585,7 +585,10 @@ impl<W: WriteColor> Standard<W> {
     /// We care about this distinction because finding each individual match
     /// costs more, so we only do it when we need to.
     fn needs_match_granularity(&self) -> bool {
-        let supports_color = self.wtr.borrow().supports_color();
+        let (supports_color, supports_hyperlinks) = {
+            let wtr = self.wtr.borrow();
+            (wtr.supports_color(), wtr.supports_hyperlinks())
+        };
         let match_colored = !self.config.colors.matched().is_none();
 
         // Coloring requires identifying each individual match.
@@ -593,7 +596,9 @@ impl<W: WriteColor> Standard<W> {
         // The column feature requires finding the position of the first match.
         || self.config.column
         // Hyperlinks with column values require finding the first match.
-        || self.config.hyperlink.format().is_column_dependent()
+        || (supports_color
+            && supports_hyperlinks
+            && self.config.hyperlink.format().is_column_dependent())
         // Requires finding each match for performing replacement.
         || self.config.replacement.is_some()
         // Emitting a line for each match requires finding each match.
