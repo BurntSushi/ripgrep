@@ -585,13 +585,20 @@ impl<W: WriteColor> Standard<W> {
     /// We care about this distinction because finding each individual match
     /// costs more, so we only do it when we need to.
     fn needs_match_granularity(&self) -> bool {
-        let supports_color = self.wtr.borrow().supports_color();
+        let (supports_color, supports_hyperlinks) = {
+            let wtr = self.wtr.borrow();
+            (wtr.supports_color(), wtr.supports_hyperlinks())
+        };
         let match_colored = !self.config.colors.matched().is_none();
 
         // Coloring requires identifying each individual match.
         (supports_color && match_colored)
         // The column feature requires finding the position of the first match.
         || self.config.column
+        // Hyperlinks with column values require finding the first match.
+        || (supports_color
+            && supports_hyperlinks
+            && self.config.hyperlink.format().is_column_dependent())
         // Requires finding each match for performing replacement.
         || self.config.replacement.is_some()
         // Emitting a line for each match requires finding each match.
@@ -1004,15 +1011,16 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         debug_assert!(!self.sunk.matches().is_empty());
         debug_assert!(!self.multi_line() || self.is_context());
 
+        let bytes = self.sunk.bytes();
         if self.config().only_matching {
             for &m in self.sunk.matches() {
                 self.write_prelude(
                     self.sunk.absolute_byte_offset() + m.start() as u64,
                     self.sunk.line_number(),
-                    Some(m.start() as u64 + 1),
+                    Some(&bytes[..m.start()]),
                 )?;
 
-                let buf = &self.sunk.bytes()[m];
+                let buf = &bytes[m];
                 self.write_colored_line(&[Match::new(0, buf.len())], buf)?;
             }
         } else if self.config().per_match {
@@ -1020,17 +1028,17 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                 self.write_prelude(
                     self.sunk.absolute_byte_offset() + m.start() as u64,
                     self.sunk.line_number(),
-                    Some(m.start() as u64 + 1),
+                    Some(&bytes[..m.start()]),
                 )?;
-                self.write_colored_line(&[m], self.sunk.bytes())?;
+                self.write_colored_line(&[m], bytes)?;
             }
         } else {
             self.write_prelude(
                 self.sunk.absolute_byte_offset(),
                 self.sunk.line_number(),
-                Some(self.sunk.matches()[0].start() as u64 + 1),
+                Some(&bytes[..self.sunk.matches()[0].start()]),
             )?;
-            self.write_colored_line(self.sunk.matches(), self.sunk.bytes())?;
+            self.write_colored_line(self.sunk.matches(), bytes)?;
         }
         Ok(())
     }
@@ -1056,7 +1064,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
             self.write_prelude(
                 self.sunk.absolute_byte_offset() + line.start() as u64,
                 self.sunk.line_number().map(|n| n + count),
-                Some(matches[0].start() as u64 + 1),
+                Some(&bytes[..matches[0].start()]),
             )?;
             count += 1;
             self.trim_ascii_prefix(bytes, &mut line);
@@ -1101,7 +1109,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                     self.write_prelude(
                         self.sunk.absolute_byte_offset() + m.start() as u64,
                         self.sunk.line_number().map(|n| n + count),
-                        Some(m.start() as u64 + 1),
+                        Some(&bytes[..m.start()]),
                     )?;
 
                     let this_line = line.with_end(upto);
@@ -1136,10 +1144,11 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
                     count += 1;
                     continue;
                 }
+                let column_start = cmp::max(line.start(), m.start());
                 self.write_prelude(
                     self.sunk.absolute_byte_offset() + line.start() as u64,
                     self.sunk.line_number().map(|n| n + count),
-                    Some(m.start().saturating_sub(line.start()) as u64 + 1),
+                    Some(&bytes[line.start()..column_start]),
                 )?;
                 count += 1;
                 self.trim_line_terminator(bytes, &mut line);
@@ -1186,10 +1195,26 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         &self,
         absolute_byte_offset: u64,
         line_number: Option<u64>,
-        column: Option<u64>,
+        column_prefix: Option<&[u8]>,
     ) -> io::Result<()> {
+        // Keep `--column` byte-based even when the hyperlink column is not.
+        let (column, hyperlink_column) = match column_prefix {
+            None => (None, None),
+            Some(prefix) => {
+                let column = prefix.len() as u64 + 1;
+                let hyperlink_column =
+                    if self.config().hyperlink.format().uses_utf16_columns() {
+                        String::from_utf8_lossy(prefix).encode_utf16().count()
+                            as u64
+                            + 1
+                    } else {
+                        column
+                    };
+                (Some(column), Some(hyperlink_column))
+            }
+        };
         let mut prelude = PreludeWriter::new(self);
-        prelude.start(line_number, column)?;
+        prelude.start(line_number, hyperlink_column)?;
         prelude.write_path()?;
         prelude.write_line_number(line_number)?;
         prelude.write_column_number(column)?;

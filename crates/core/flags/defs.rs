@@ -3075,9 +3075,11 @@ given), then it is automatically replaced with the value 1.
 .TP 12
 \fB{column}\fP
 Optional, but requires the presence of \fB{line}\fP. If appropriate, this is
-replaced with the column number of a match. If no column number is available
-(for example, if \fB\-\-no\-column\fP was given), then it is automatically
-replaced with the value 1.
+replaced with the column number of a match. For VS Code-compatible schemes
+(\fBvscode\fP, \fBvscode-insiders\fP, \fBvscodium\fP and \fBcursor\fP), the
+column is measured in UTF-16 code units. All other formats measure it in
+bytes. If no column number is available, then it is automatically replaced
+with the value 1.
 .TP 12
 \fB{wslprefix}\fP
 Optional. This is a special value that is set to
