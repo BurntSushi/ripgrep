@@ -1049,6 +1049,10 @@ impl<'a> Parser<'a> {
         };
         let mut first = true;
         let mut in_range = false;
+        // A range can only start after a single literal character. POSIX
+        // classes and completed ranges may expand to multiple ranges, so a
+        // following '-' is literal in those cases.
+        let mut can_start_range = false;
         loop {
             let Some(c) = self.bump() else {
                 return if self.opts.allow_unclosed_class == true {
@@ -1066,22 +1070,26 @@ impl<'a> Parser<'a> {
                 ']' => {
                     if first {
                         ranges.push((']', ']'));
+                        can_start_range = true;
                     } else {
                         break;
                     }
                 }
                 '-' => {
-                    if first {
+                    if first || (!in_range && !can_start_range) {
                         ranges.push(('-', '-'));
+                        can_start_range = true;
                     } else if in_range {
                         // invariant: in_range is only set when there is
                         // already at least one character seen.
                         let r = ranges.last_mut().unwrap();
                         add_to_last_range(&self.glob, r, '-')?;
                         in_range = false;
+                        can_start_range = false;
                     } else {
                         assert!(!ranges.is_empty());
                         in_range = true;
+                        can_start_range = false;
                     }
                 }
                 // Check for POSIX character class syntax: [[:name:]]
@@ -1091,10 +1099,12 @@ impl<'a> Parser<'a> {
                     if let Some(class_ranges) = self.try_parse_posix_class() {
                         ranges.extend(class_ranges);
                         in_range = false;
+                        can_start_range = false;
                     } else {
                         // Not a valid POSIX class, treat '[' as literal
                         ranges.push(('[', '['));
                         in_range = false;
+                        can_start_range = true;
                     }
                 }
                 c => {
@@ -1108,6 +1118,10 @@ impl<'a> Parser<'a> {
                         )?;
                     } else {
                         ranges.push((c, c));
+                        can_start_range = true;
+                    }
+                    if in_range {
+                        can_start_range = false;
                     }
                     in_range = false;
                 }
@@ -1416,6 +1430,21 @@ mod tests {
     // Invalid POSIX class name: consumed up to ':]', '[' pushed as
     // literal in the bracket expression, the bracket closes at next ']'.
     syntax!(posix7, "[[:bogus:]]", vec![rclass(&[('[', '[')])]);
+    syntax!(
+        posix8,
+        "[[:digit:]-a]",
+        vec![rclass(&[('0', '9'), ('-', '-'), ('a', 'a')])]
+    );
+    syntax!(
+        posix9,
+        "[[:alpha:]-0]",
+        vec![rclass(&[('A', 'Z'), ('a', 'z'), ('-', '-'), ('0', '0')])]
+    );
+    syntax!(
+        posix10,
+        "[a-d-z]",
+        vec![rclass(&[('a', 'd'), ('-', '-'), ('z', 'z')])]
+    );
 
     syntaxerr!(err_unclosed1, "[", ErrorKind::UnclosedClass);
     syntaxerr!(err_unclosed2, "[]", ErrorKind::UnclosedClass);
@@ -1782,6 +1811,11 @@ mod tests {
     matches!(posix_dash2, "[-[:digit:]]", "3");
     matches!(posix_dash3, "[[:digit:]-]", "8");
     matches!(posix_dash4, "[[:digit:]-]", "-");
+    matches!(posix_dash5, "[[:digit:]-a]", "-");
+    matches!(posix_dash6, "[[:digit:]-a]", "a");
+    nmatches!(posix_dash7, "[[:digit:]-a]", "@");
+    matches!(posix_dash8, "[a-d-z]", "-");
+    nmatches!(posix_dash9, "[a-d-z]", "e");
 
     macro_rules! extract {
         ($which:ident, $name:ident, $pat:expr, $expect:expr) => {
