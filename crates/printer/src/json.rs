@@ -67,6 +67,7 @@ impl JSONBuilder {
             config: self.config.clone(),
             wtr: CounterWriter::new(wtr),
             matches: vec![],
+            buf: vec![],
         }
     }
 
@@ -489,6 +490,11 @@ pub struct JSON<W> {
     config: Config,
     wtr: CounterWriter<W>,
     matches: Vec<Match>,
+    /// A reusable buffer that holds one serialized message.
+    ///
+    /// The serializer does many tiny writes for every message. They are much
+    /// cheaper when they go to a `Vec<u8>` instead of the underlying writer.
+    buf: Vec<u8>,
 }
 
 impl<W: io::Write> JSON<W> {
@@ -550,13 +556,14 @@ impl<W: io::Write> JSON<W> {
         &mut self,
         message: &jsont::Message<'_>,
     ) -> io::Result<()> {
+        self.buf.clear();
         if self.config.pretty {
-            json::to_writer_pretty(&mut self.wtr, message)?;
+            json::to_writer_pretty(&mut self.buf, message)?;
         } else {
-            json::to_writer(&mut self.wtr, message)?;
+            json::to_writer(&mut self.buf, message)?;
         }
-        let _ = self.wtr.write(b"\n")?; // This will always be Ok(1) when successful.
-        Ok(())
+        self.buf.push(b'\n');
+        self.wtr.write_all(&self.buf)
     }
 }
 
