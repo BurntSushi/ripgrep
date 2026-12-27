@@ -722,6 +722,14 @@ fn parse_excludes_file(data: &[u8]) -> Option<PathBuf> {
 
     use regex_automata::{meta::Regex, util::syntax};
 
+    // Most git configs don't set `core.excludesFile`. Building the regex below
+    // is a noticeable part of the start-up time of short searches, so don't do
+    // it when it can't match.
+    const KEY: &[u8] = b"excludesfile";
+    if !data.windows(KEY.len()).any(|w| w.eq_ignore_ascii_case(KEY)) {
+        return None;
+    }
+
     // N.B. This is the lazy approach, and isn't technically correct, but
     // probably works in more circumstances. I guess we would ideally have
     // a full INI parser. Yuck.

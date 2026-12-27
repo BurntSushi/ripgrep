@@ -1342,6 +1342,13 @@ impl BinaryDetection {
 
 /// Builds the file type matcher from low level arguments.
 fn types(low: &LowArgs) -> anyhow::Result<ignore::types::Types> {
+    // Unless a type is selected, file types never influence which files are
+    // searched. So avoid parsing the default definitions at start-up when
+    // there's nothing to select and no need to print them.
+    if low.type_changes.is_empty() && !matches!(low.mode, Mode::Types) {
+        return Ok(ignore::types::Types::empty());
+    }
+
     let mut builder = ignore::types::TypesBuilder::new();
     builder.add_defaults();
     for tychange in low.type_changes.iter() {
