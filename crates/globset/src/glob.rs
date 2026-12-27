@@ -391,7 +391,7 @@ impl Glob {
                 _ => return None,
             }
         }
-        if lit.is_empty() { None } else { Some(lit) }
+        if lit.len() <= 1 { None } else { Some(lit) }
     }
 
     /// This is like `ext`, but returns an extension even if it isn't sufficient
@@ -416,7 +416,7 @@ impl Glob {
                 _ => return None,
             }
         }
-        if ext.last() != Some(&'.') {
+        if ext.last() != Some(&'.') || ext.len() <= 1 {
             None
         } else {
             ext.reverse();
@@ -578,7 +578,7 @@ impl Glob {
             let Token::Literal(c) = *t else { return None };
             lit.push(c);
         }
-        Some(lit)
+        if lit == ".." { None } else { Some(lit) }
     }
 
     /// Returns a regex for the basename when it determines the whole match.
