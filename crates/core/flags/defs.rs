@@ -7577,6 +7577,9 @@ fn test_type_list() {
 
     let args = parse_low_raw(["--type-list"]).unwrap();
     assert_eq!(Mode::Types, args.mode);
+
+    let args = parse_low_raw(["--type-list", "-l"]).unwrap();
+    assert_eq!(Mode::Types, args.mode);
 }
 
 /// -u/--unrestricted

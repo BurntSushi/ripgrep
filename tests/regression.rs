@@ -1908,3 +1908,20 @@ rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
             .stdout()
     );
 });
+
+// See: https://github.com/BurntSushi/ripgrep/issues/3698
+rgtest!(
+    r3698_files_not_overridden_by_search_mode,
+    |dir: Dir, _: TestCommand| {
+        dir.create("a.txt", "hello\n");
+        dir.create("b.txt", "bye\n");
+        for flag in ["-l", "-c", "--json"] {
+            let got =
+                dir.command().args(["--files", "--sort=path", flag]).stdout();
+            eqnice!("a.txt\nb.txt\n", got);
+            let got =
+                dir.command().args([flag, "--files", "--sort=path"]).stdout();
+            eqnice!("a.txt\nb.txt\n", got);
+        }
+    }
+);

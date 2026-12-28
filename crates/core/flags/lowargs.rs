@@ -172,20 +172,15 @@ impl Default for Mode {
 
 impl Mode {
     /// Update this mode to the new mode while implementing various override
-    /// semantics. For example, a search mode cannot override a non-search
-    /// mode.
+    /// semantics. For example, a search mode cannot override a mode that lists
+    /// files or types.
     pub(crate) fn update(&mut self, new: Mode) {
-        match *self {
-            // If we're in a search mode, then anything can override it.
-            Mode::Search(_) => *self = new,
-            _ => {
-                // Once we're in a non-search mode, other non-search modes
-                // can override it. But search modes cannot. So for example,
-                // `--files -l` will still be Mode::Files.
-                if !matches!(*self, Mode::Search(_)) {
-                    *self = new;
-                }
-            }
+        match (*self, new) {
+            // Listing files or types isn't overridden by a search mode. So for
+            // example, `--files -l` will still be Mode::Files.
+            (Mode::Files | Mode::Types, Mode::Search(_)) => {}
+            // Otherwise, the last mode given wins.
+            _ => *self = new,
         }
     }
 }
