@@ -292,10 +292,21 @@ impl Glob {
     }
 
     /// Returns a matcher for this pattern.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the generated regex cannot be compiled. Use
+    /// [`Glob::try_compile_matcher`] to handle this error.
     pub fn compile_matcher(&self) -> GlobMatcher {
-        let re =
-            new_regex(&self.re).expect("regex compilation shouldn't fail");
-        GlobMatcher { pat: self.clone(), re }
+        self.try_compile_matcher().expect("regex compilation shouldn't fail")
+    }
+
+    /// Returns a matcher for this pattern, or an error if the generated
+    /// regex cannot be compiled. This can happen when the compiled regex
+    /// would exceed the regex engine's size limit.
+    pub fn try_compile_matcher(&self) -> Result<GlobMatcher, Error> {
+        let re = new_regex(&self.re)?;
+        Ok(GlobMatcher { pat: self.clone(), re })
     }
 
     /// Returns a strategic matcher.
@@ -1427,6 +1438,13 @@ mod tests {
     syntaxerr!(err_alt2, "{a,{b,c}", ErrorKind::UnclosedAlternates);
     syntaxerr!(err_alt3, "a,b}", ErrorKind::UnopenedAlternates);
     syntaxerr!(err_alt4, "{a,b}}", ErrorKind::UnopenedAlternates);
+
+    #[test]
+    fn matcher_size_limit() {
+        let glob = Glob::new(&"*a".repeat(120_000)).unwrap();
+        let err = glob.try_compile_matcher().unwrap_err();
+        assert!(std::matches!(err.kind(), ErrorKind::Regex(_)));
+    }
 
     #[test]
     fn nested_alternates_depth_limit() {
